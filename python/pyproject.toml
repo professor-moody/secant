@@ -16,6 +16,11 @@ dependencies = ["numpy"]
 torch = ["torch"]
 test = ["pytest", "numpy"]
 
+[project.urls]
+Homepage = "https://professor-moody.github.io/secant/"
+Repository = "https://github.com/professor-moody/secant"
+Documentation = "https://professor-moody.github.io/secant/"
+
 [tool.setuptools]
 packages = ["secant"]
 

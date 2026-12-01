@@ -11,7 +11,7 @@
 [![Blog Series](https://img.shields.io/badge/Blog_Series-m00dy.sh-12704f?style=flat-square)](https://m00dy.sh/notes/sparks-to-secant-weight-space-programming-series)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://opensource.org/licenses/Apache-2.0)
 [![Rust](https://img.shields.io/badge/Rust-2021_Edition-orange?style=flat-square)](https://www.rust-lang.org/)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square)](https://www.python.org/)
 
 [Recipes](docs/RECIPES.md) · [Quickstart](docs/quickstart.md) · [Test drive](examples/test-drive/README.md) · [PyTorch guide](docs/PYTORCH-10-LINE-HEALING-GUIDE.md) · [Technical paper](docs/PAPER.md)
 
@@ -20,6 +20,8 @@
 Secant is a single Rust CLI to scan, diff against a base model, and patch `.safetensors` and `.gguf` files directly on disk. It needs no Python and no GPU. It reads the file format itself, so nothing gets loaded into PyTorch, llama.cpp, or vLLM.
 
 ```sh
+cargo install --git https://github.com/professor-moody/secant --locked secant-cli
+# or, from a local clone:
 cargo install --path crates/secant-cli
 ```
 

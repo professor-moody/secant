@@ -23,6 +23,8 @@ jobs:
 
       - name: Install Python package and run pytest
         run: |
+          test -x "$PWD/target/release/secant"
+          test -f "$PWD/target/release/libsecant.so"
           python -m pip install --upgrade pip
           python -m pip install -e "./python[torch,test]"
-          SECANT_BIN="$PWD/target/release/secant" SECANT_LIB="$PWD/target/release/libsecant.so" pytest python/tests -ra
+          SECANT_BIN="$PWD/target/release/secant" SECANT_LIB="$PWD/target/release/libsecant.so" python -m pytest python/tests -ra

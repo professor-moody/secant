@@ -54,13 +54,18 @@ fn secant_bin() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(v));
     }
+    let bin_name = format!("secant{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe().ok()?;
-    let p = exe.parent()?.parent()?.join("secant");
-    if p.exists() {
-        Some(p)
-    } else {
-        None
+    for dir in exe.ancestors().skip(1).take(6) {
+        let p = dir.join(&bin_name);
+        if p.is_file() {
+            return Some(p);
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("target") {
+            break;
+        }
     }
+    None
 }
 
 /// Both binaries or None (after printing NOT_RUN).

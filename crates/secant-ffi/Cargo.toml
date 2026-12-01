@@ -6,7 +6,6 @@ license.workspace = true
 authors.workspace = true
 description = "C ABI for Secant (libsecant.a / libsecant.so)"
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 readme.workspace = true
 exclude = [
@@ -25,3 +24,4 @@ secant-core.workspace = true
 
 [dev-dependencies]
 secant-core.workspace = true
+serde_json.workspace = true

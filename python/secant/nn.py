@@ -45,7 +45,7 @@ try:
     from torch import nn
     from torch.nn import functional as F
 except ImportError as exc:  # pragma: no cover - exercised only without torch
-    raise ImportError("secant.nn needs torch; install with `pip install secant[torch]`") from exc
+    raise ImportError("secant.nn needs torch; install with `pip install -e './python[torch]'` (or `pip install torch`)") from exc
 
 from ._linalg import DirectionError, orthonormalize_rows
 from ._safetensors import write_safetensors
