@@ -1,8 +1,16 @@
-# Quickstart Inspect, Edit, and Verify Weights
+# Quickstart: Inspect, Edit, and Verify Weights
 
 Secant is a single Rust CLI to scan, diff against a base model, and patch `.safetensors` and `.gguf` files directly on disk, with no Python and no GPU required. An optional Python layer keeps chosen directions fixed during LoRA fine-tuning.
 
 Start with [the four jobs on demo files](#try-the-four-jobs-on-demo-files): it takes a few minutes and needs no model download. The numbered workflows after it are the full research path: capture directions, compose a calibrated edit, patch a real checkpoint, and lock later training. They are templates for your own checkpoint, activations, and tensor names. You can also [watch the terminal recordings](#7-watch-it-run-real-terminal-recordings) of a full edit on a 1.7B checkpoint first.
+
+| Section | What you do | What you need |
+|---|---|---|
+| [Four jobs on demo files](#try-the-four-jobs-on-demo-files) | Diff, scan, patch, and lock on tiny generated files | Rust and Python 3 (standard library only); PyTorch for job 4 |
+| [1. Build and install](#1-build-and-install) | Build the CLI and the Python package | Rust/Cargo and Python |
+| [2 to 5. Workflows 1 to 4](#2-workflow-1-inspect-a-checkpoint-and-read-its-weights) | Inspect, compose, patch, and lock a real checkpoint | Your checkpoint, activations, and tensor names |
+| [6. Local self-test](#local-self-test) | Reproduce reference hashes byte for byte | Nothing to download |
+| [7. Terminal recordings](#7-watch-it-run-real-terminal-recordings) | Watch a full edit of a 1.7B checkpoint | Nothing |
 
 ---
 
@@ -18,7 +26,9 @@ python3 examples/test-drive/test_drive.py --work-dir secant-demo
 cd secant-demo
 ```
 
-**1. Diff against the base.** Which tensors differ from the clean model, and by how much?
+### Job 1: Diff Against the Base
+
+Which tensors differ from the clean model, and by how much?
 
 ```bash
 secant read --model trojan_f32.safetensors --reference clean_f32/model.safetensors \
@@ -28,9 +38,12 @@ secant audit-trojan --model trojan_f32.safetensors --reference clean_f32/model.s
   --tensor 'model.layers.*.mlp.down_proj.weight' --vocab-tensor model.embed_tokens.weight
 ```
 
-`read` lists a difference of `1.414214e0` for `model.layers.1.mlp.down_proj.weight` and `0.000000e0` for layers 0, 2, and 3. `audit-trojan` marks layers 0, 2, and 3 `identical` and shows layer 1 with all of its change in one direction (`1.0000`), plus the vocabulary tokens that direction promotes. Both exit `0`.
+What you should see (both commands exit `0`):
 
-**2. Scan, then repair a copy.**
+- `read` lists a difference of `1.414214e0` for `model.layers.1.mlp.down_proj.weight` and `0.000000e0` for layers 0, 2, and 3.
+- `audit-trojan` marks layers 0, 2, and 3 `identical` and shows layer 1 with all of its change in one direction (`1.0000`), plus the vocabulary tokens that direction promotes.
+
+### Job 2: Scan, Then Repair a Copy
 
 ```bash
 secant sanitize --model bad_q4k_nan.gguf --receipt scan.json --attempt-id demo
@@ -38,9 +51,14 @@ secant sanitize --model bad_q4k_nan.gguf --clamp-nonfinite --out fixed.gguf \
   --receipt fix.json --attempt-id demo-fix
 ```
 
-The scan exits `1` with one `quant_scale_nan` finding: a `Q4_K` block whose scale header is `NaN`. The repair zeroes that block, rescans the result, publishes `fixed.gguf`, and exits `0` with status `remediated`.
+What you should see:
 
-**3. Patch in place.** Zero the embedding row for token 7 in a copy of the clean model, then check that nothing else moved:
+- The scan exits `1` with one `quant_scale_nan` finding: a `Q4_K` block whose scale header is `NaN`.
+- The repair zeroes that block, rescans the result, publishes `fixed.gguf`, and exits `0` with status `remediated`.
+
+### Job 3: Patch in Place
+
+Zero the embedding row for token 7 in a copy of the clean model, then check that nothing else moved:
 
 ```bash
 cp clean_f32/model.safetensors edit-me.safetensors
@@ -61,9 +79,19 @@ secant verify-patch --base clean_f32/model.safetensors --patched edit-me.safeten
   --expect-changed model.embed_tokens.weight
 ```
 
-`patch` reports `64 / 8192` entries changed, a passing verification gate, and the new SHA-256. `verify-patch` reports an identical header, 8 of 9 tensors byte-identical, and exits `0`. Run `secant read --model edit-me.safetensors --reference clean_f32/model.safetensors --top-k-singular 1 --top-cols 1` and only `model.embed_tokens.weight` shows a nonzero difference.
+What you should see:
 
-**4. Lock directions during fine-tuning.** This one needs PyTorch. Go back to the repository root, where the `python/` package lives, and install it:
+- `patch` reports `64 / 8192` entries changed, a passing verification gate, and the new SHA-256.
+- `verify-patch` reports an identical header, 8 of 9 tensors byte-identical, and exits `0`.
+- A diff against the clean model shows a nonzero difference only in `model.embed_tokens.weight`:
+
+```bash
+secant read --model edit-me.safetensors --reference clean_f32/model.safetensors --top-k-singular 1 --top-cols 1
+```
+
+### Job 4: Lock Directions During Fine-Tuning
+
+This one needs PyTorch. Go back to the repository root, where the `python/` package lives, and install it:
 
 ```bash
 cd ..
@@ -72,10 +100,19 @@ pip install -e "./python[torch]"
 
 Then run the example in the [PyTorch guide](PYTORCH-10-LINE-HEALING-GUIDE.md).
 
-Reference hashes from our runs (the same bytes on macOS arm64 and Linux x86_64): `clean_f32/model.safetensors` `64e30a91f547a7ac28e7e84852e1e30e8675294d172a6144d2de812d3b6b8567`, `trojan_f32.safetensors` `fe07e95eba8c2f0d8b52082df919a92e8eb67b3456658e0d2bf3469977542ee7`, patched `edit-me.safetensors` `f84e2a02c52324d0b2d935545efcf150ea9f166a91ceb5d2391eb3fbab9fd108`.
+```{dropdown} Reference hashes for the demo files
+From our runs (the same bytes on macOS arm64 and Linux x86_64):
+
+| File | SHA-256 |
+|---|---|
+| `clean_f32/model.safetensors` | `64e30a91f547a7ac28e7e84852e1e30e8675294d172a6144d2de812d3b6b8567` |
+| `trojan_f32.safetensors` | `fe07e95eba8c2f0d8b52082df919a92e8eb67b3456658e0d2bf3469977542ee7` |
+| patched `edit-me.safetensors` | `f84e2a02c52324d0b2d935545efcf150ea9f166a91ceb5d2391eb3fbab9fd108` |
+```
 
 ---
 
+(1-build-and-install)=
 ## 1. Build and Install
 
 Run from the repository root with Rust/Cargo and Python installed. Installation time depends on your machine and cached dependencies.
@@ -100,25 +137,29 @@ pytest python/tests
 
 | Stage | Subcommand | What It Does |
 | :--- | :--- | :--- |
-| **01 · Audit & Read** | secant profiles | Lists research profiles, such as think-loop-fix and security-auditor-b1b2b3, and their edit slots. |
-| | secant inspect | Lists tensor names, shapes, storage types, and byte offsets. |
-| | secant read | Measures matrix size, leading directions, and optional vocabulary scores. With --reference, reports how each tensor differs from a base checkpoint. |
-| | secant audit-trojan | Ranks matrices by unusual spectral structure; with --reference, ranks the changes against a base checkpoint and lists the tokens they promote. |
-| | secant sanitize | Static weight-value scanner and optional repair for NaN, Inf, scale headers across all 24 reviewed GGUF block formats (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`), divisor scales, routing IDs, and companion configs, with optional `--sarif` 2.1.0 output. Zero and finite subnormal multiplier scales pass by default; `--flush-subnormal` is opt-in. |
-| | secant probe | Deterministic generator for boundary-value test fixtures (`class1`..`class4` via `--class all`; opt-in `--class class5 --format gguf` for all 24 GGUF scale formats). |
-| **02 · Analyze & Compose** | secant analyze | Combines layer rankings from captured signal-to-noise measurements. |
-| | secant compose | Makes supplied directions perpendicular, selects layers from --analysis, and sizes edits from reference activations. |
-| **03 · Patch** | secant patch | Edits F32, F16, BF16, F64, I32, and I64 tensors, writing a copy by default or the same file with --in-place. |
-| | secant verify-patch | Checks header identity and byte identity outside the supplied tensor allowlist. |
-| | secant quant patch | Edits selected Q8\_0 blocks, writing a new checkpoint by default or the same file with --in-place. |
-| | secant quant witness (verify) | Measures quantization error and optional reordering of 128-column panels. |
-| | secant quant roundtrip | Encodes and decodes a matrix to measure compression error. |
-| **04 · Lock & Heal** | secant heal | Removes protected output components from an existing adapter and optionally merges it. |
-| | secant verify-subspace | Compares a base and healed checkpoint at selected tensors, checking leakage against --tol. |
+| **01 · Audit & Read** | `secant profiles` | Lists research profiles, such as think-loop-fix and security-auditor-b1b2b3, and their edit slots. |
+| | `secant inspect` | Lists tensor names, shapes, storage types, and byte offsets. |
+| | `secant read` | Measures matrix size, leading directions, and optional vocabulary scores. With --reference, reports how each tensor differs from a base checkpoint. |
+| | `secant audit-trojan` | Ranks matrices by unusual spectral structure; with --reference, ranks the changes against a base checkpoint and lists the tokens they promote. |
+| | `secant sanitize` | Static weight-value scanner with optional repair (details below the table). |
+| | `secant probe` | Deterministic generator for boundary-value test fixtures (details below the table). |
+| **02 · Analyze & Compose** | `secant analyze` | Combines layer rankings from captured signal-to-noise measurements. |
+| | `secant compose` | Makes supplied directions perpendicular, selects layers from --analysis, and sizes edits from reference activations. |
+| **03 · Patch** | `secant patch` | Edits F32, F16, BF16, F64, I32, and I64 tensors, writing a copy by default or the same file with --in-place. |
+| | `secant verify-patch` | Checks header identity and byte identity outside the supplied tensor allowlist. |
+| | `secant quant patch` | Edits selected Q8\_0 blocks, writing a new checkpoint by default or the same file with --in-place. |
+| | `secant quant witness` (verify) | Measures quantization error and optional reordering of 128-column panels. |
+| | `secant quant roundtrip` | Encodes and decodes a matrix to measure compression error. |
+| **04 · Lock & Heal** | `secant heal` | Removes protected output components from an existing adapter and optionally merges it. |
+| | `secant verify-subspace` | Compares a base and healed checkpoint at selected tensors, checking leakage against --tol. |
+
+- **`secant sanitize`** checks NaN, Inf, scale headers across all 24 reviewed GGUF block formats (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`), divisor scales, routing IDs, and companion configs, with optional `--sarif` 2.1.0 output. Zero and finite subnormal multiplier scales pass by default; `--flush-subnormal` is opt-in.
+- **`secant probe`** writes `class1`..`class4` via `--class all`; opt-in `--class class5 --format gguf` covers all 24 GGUF scale formats.
 
 ---
 
-## 2. Workflow 1 Inspect a Checkpoint and Read Its Weights
+(2-workflow-1-inspect-a-checkpoint-and-read-its-weights)=
+## 2. Workflow 1: Inspect a Checkpoint and Read Its Weights
 
 `inspect` lists the tensors in a checkpoint. `read` measures matrix structure and can score vocabulary tokens against its leading directions. Neither command runs inference. Treat the vocabulary scores as clues about static weights, not predictions of what the model will say. A memory map lets the program access file bytes without first loading the whole checkpoint into a framework.
 
@@ -143,11 +184,13 @@ secant read \
 - `top_cols`: the tensor's input columns with the largest L2 norm (`col`, `l2`). This list belongs to the tensor, not to a singular direction.
 - `vocab_projection`: when `--vocab-tensor` is supplied, the leading output direction $u_1$ is scored against every vocabulary row to list the most promoted and most suppressed token IDs.
 
-> **Takeaway:** You can see a checkpoint's layout and the structure of any matrix without loading the model, and the `read` receipt confirms the file was not modified.
+```{tip} Takeaway
+You can see a checkpoint's layout and the structure of any matrix without loading the model, and the `read` receipt confirms the file was not modified.
+```
 
 ---
 
-## 3. Workflow 2 Capture Directions and Prepare an Edit
+## 3. Workflow 2: Capture Directions and Prepare an Edit
 
 A contrastive direction is the difference between the average activations of two prompt groups. The snippet below assumes you have already collected those activations at the final prompt token. Check that a direction separates held-out examples before using it in an edit:
 
@@ -193,17 +236,21 @@ secant compose \
   --json
 ```
 
-> **What calibration guarantees:** The requested shift is calculated for the supplied reference activation. Different inputs and lower-precision storage can change the realized shift. The profile supplies each slot's sign; the flag is not a universal “make every edit negative” switch. The reported `Qwen3.5-4B` completion results also depend on the specific directions, prompts, and doses described in the paper.
+```{note} What calibration guarantees
+The requested shift is calculated for the supplied reference activation. Different inputs and lower-precision storage can change the realized shift. The profile supplies each slot's sign; the flag is not a universal "make every edit negative" switch. The reported `Qwen3.5-4B` completion results also depend on the specific directions, prompts, and doses described in the paper.
+```
 
-> **Takeaway:** `analyze` picks layers, `compose` turns directions into a reviewable plan. Nothing touches a checkpoint until you run `patch`.
+```{tip} Takeaway
+`analyze` picks layers, `compose` turns directions into a reviewable plan. Nothing touches a checkpoint until you run `patch`.
+```
 
 ---
 
-## 4. Workflow 3 Write and Verify a Patched Copy
+## 4. Workflow 3: Write and Verify a Patched Copy
 
 Use the model revision and tensor layout for which you prepared the plan. Set the shell variable `CHANGED_TENSORS` to the exact comma-separated checkpoint tensor names the plan changes. Each listed tensor must actually differ from the base, or `verify-patch` exits `1`. The verifier does not infer this list, and a difference does not prove that the intended numerical edit happened.
 
-### Option A Floating-Point Weights
+### Option A: Floating-Point Weights
 
 Use `secant patch` for supported floating-point tensors. Keep the base file for verification.
 
@@ -221,7 +268,7 @@ secant verify-patch \
   --json
 ```
 
-### Option B Compressed `Q8_0` Weights
+### Option B: Compressed `Q8_0` Weights
 
 A `Q8_0` block stores 32 weights in 34 bytes. The patcher decodes and re-encodes blocks that intersect the edit, while retaining untouched block bytes. You need a plan and vectors prepared for this same model and layout. The example writes a new file; `--in-place` is a separate choice that mutates the input.
 
@@ -245,13 +292,17 @@ secant verify-patch \
   --json
 ```
 
-> **Format limit:** Four `Q8_0` blocks fit in a 128-column panel. A `Q4_K` superblock spans two such panels and shares encoding parameters across them. `secant quant patch` therefore refuses `Q4_K`. Block alignment does not guarantee that a behavioral edit will succeed; the guide's numerical results are measurements from specific experiments.
+```{warning} Format limit
+Four `Q8_0` blocks fit in a 128-column panel. A `Q4_K` superblock spans two such panels and shares encoding parameters across them. `secant quant patch` therefore refuses `Q4_K`. Block alignment does not guarantee that a behavioral edit will succeed; the guide's numerical results are measurements from specific experiments.
+```
 
-> **Takeaway:** Patch a copy, then let `verify-patch` prove that only the tensors you named changed. Steps 4 and 5 of the [recordings](#7-watch-it-run-real-terminal-recordings) show this on a real checkpoint.
+```{tip} Takeaway
+Patch a copy, then let `verify-patch` prove that only the tensors you named changed. Steps 4 and 5 of the [recordings](#7-watch-it-run-real-terminal-recordings) show this on a real checkpoint.
+```
 
 ---
 
-## 5. Workflow 4 Constrain a LoRA Adapter
+## 5. Workflow 4: Constrain a LoRA Adapter
 
 LoRA learns an adapter while the original weights stay fixed. Ordinary LoRA can add a component along a direction you removed earlier. Projecting only the gradient may not prevent this because AdamW rescales the gradient's coordinates.
 
@@ -301,12 +352,14 @@ secant verify-subspace \
   --json
 ```
 
-> **Takeaway:** Use `ProjectThenHealLinear` while training and `secant heal` for an adapter that already exists, then measure leakage again after any merge or precision change.
+```{tip} Takeaway
+Use `ProjectThenHealLinear` while training and `secant heal` for an adapter that already exists, then measure leakage again after any merge or precision change.
+```
 
 ---
 
 (local-self-test)=
-## 6. Workflow 5 Try a Small Local Self-Test
+## 6. Workflow 5: Try a Small Local Self-Test
 
 This small example needs no model download or GPU. It creates a test file with non-finite values, writes a repaired copy, and checks the changed tensor boundaries. Run it in a fresh scratch directory because these commands refuse existing outputs. The hashes below are retained expected values, not timing guarantees. This checks the file tools, not inference-runtime safety.
 
@@ -345,10 +398,12 @@ secant sanitize --model fixtures-c5/class5-quant-scales.gguf \
 # -> exit 0, status="remediated", after=0 findings, sha256 = 9712c61401dd60afa3ea2dc52c9d7d89d55bac249200f73e082d86aa8f4bb8ed
 ```
 
-> **Takeaway:** If your hashes match the ones above, your build reproduces the reference outputs byte for byte. For the 83-case differential comparison across all 24 GGUF formats against `llama.cpp --check-tensors`, see [Recipe 7](RECIPES.md#recipe-7-test-a-scanner-with-synthetic-fixtures).
+```{tip} Takeaway
+If your hashes match the ones above, your build reproduces the reference outputs byte for byte. For the 83-case differential comparison across all 24 GGUF formats against `llama.cpp --check-tensors`, see [Recipe 7](RECIPES.md#recipe-7-test-a-scanner-with-synthetic-fixtures).
+```
 
 (7-watch-it-run-real-terminal-recordings)=
-## 7. Watch It Run Real Terminal Recordings
+## 7. Watch It Run: Real Terminal Recordings
 
 The six terminal captures below show the compiled `secant` release binary running each step of an edit on [`HuggingFaceTB/SmolLM2-1.7B-Instruct`](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct) (`3.4 GB` `BF16` `.safetensors`, SHA-256 `f55217be...a0e8`), producing the patched file (`4d036572...4f0b`) from the paper's live-healing experiment (Regime A).
 

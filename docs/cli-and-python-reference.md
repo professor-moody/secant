@@ -8,7 +8,12 @@ Choose the interface that matches your workflow: shell commands, Python training
 
 A **receipt** is a structured record of a command's inputs, measurements, and checks. A successful exit applies to the command's stated scope; it does not certify the model's behavior.
 
-Command shapes are defined by the shipping Rust argument definitions; the recipes use those flags. Python signatures come from `python/secant/nn.py`. Pin the binary and source revision together: installed help describes that executable, not necessarily an unbuilt checkout. Examples with angle-bracket placeholders are templates, not shell-ready commands.
+How to read this page:
+
+- Command shapes are defined by the shipping Rust argument definitions; the recipes use those flags.
+- Python signatures come from `python/secant/nn.py`.
+- Pin the binary and source revision together: installed help describes that executable, not necessarily an unbuilt checkout.
+- Examples with angle-bracket placeholders are templates, not shell-ready commands.
 
 ---
 
@@ -16,13 +21,21 @@ Command shapes are defined by the shipping Rust argument definitions; the recipe
 
 Secant uses three exit-code classes. A completed read or audit can exit `0` while reporting outliers; only commands with a policy gate turn findings into exit `1`:
 
-| Exit Code | Meaning | Example |
+| Exit Code | Class | Meaning |
 |---|---|---|
-| **0** | **PASS**: Operation or verification gate succeeded. | verify-patch confirmed every non-target tensor is byte-identical; verify-subspace confirmed max abs(D ΔW) ≤ --tol for row basis D with k rows and dout columns. |
-| **1** | **GATE FAILED**: A deterministic check ran to completion and found a violation. | verify-subspace measured leakage above --tol; sanitize finished its scan and findings remain. |
-| **2** | **USAGE / IO / UNDETERMINABLE**: Invalid arguments, missing file, malformed container, or a verdict that cannot be computed. | Missing --model, an unknown subcommand, a truncated GGUF header, or a verify-subspace tensor holding NaN/Inf (verdict unknown, never pass). |
+| **0** | **PASS** | Operation or verification gate succeeded. |
+| **1** | **GATE FAILED** | A deterministic check ran to completion and found a violation. |
+| **2** | **USAGE / IO / UNDETERMINABLE** | Invalid arguments, missing file, malformed container, or an uncomputable verdict. |
 
+Examples:
+
+- **0**: verify-patch confirmed every non-target tensor is byte-identical; verify-subspace confirmed max abs(D ΔW) ≤ --tol for row basis D with k rows and dout columns.
+- **1**: verify-subspace measured leakage above --tol; sanitize finished its scan and findings remain.
+- **2**: Missing --model, an unknown subcommand, a truncated GGUF header, or a verify-subspace tensor holding NaN/Inf (verdict unknown, never pass).
+
+```{note}
 `patch` is the exception: any failure to apply the plan, including a missing or unreadable `--base`, exits `1`, and nothing is published. Bad usage, or a plan that cannot be read or parsed, exits `2`. `quant patch` follows the general table above.
+```
 
 The C ABI uses a separate five-value return code (Section 4).
 
@@ -30,24 +43,32 @@ The C ABI uses a separate five-value return code (Section 4).
 
 ## 2. `secant` CLI Subcommands
 
-The binary has sixteen functional root subcommands: `profiles`, `inspect`, `read`, `audit-trojan`, `analyze`, `compose`, `patch`, `verify-patch`, `sanitize`, `scan-sinks`, `probe`, `heal`, `verify-subspace`, `quant`, `rotation-test` and `fetch-tensor`, plus Clap's `help`. `quant` contains `witness` (alias `verify`), `patch` and `roundtrip`. `rotation-test` and `fetch-tensor` are described in [Native WSP Extensions](native-wsp-extensions.md). The global `--go-arm64-fma` flag selects the arm64 Go oracle's fused multiply-adds; the default is unfused `float64`.
+The binary has sixteen functional root subcommands: `profiles`, `inspect`, `read`, `audit-trojan`, `analyze`, `compose`, `patch`, `verify-patch`, `sanitize`, `scan-sinks`, `probe`, `heal`, `verify-subspace`, `quant`, `rotation-test` and `fetch-tensor`, plus Clap's `help`.
 
-### `secant profiles`
+- `quant` contains `witness` (alias `verify`), `patch` and `roundtrip`.
+- `rotation-test` and `fetch-tensor` are described in [Native WSP Extensions](native-wsp-extensions.md).
+- The global `--go-arm64-fma` flag selects the arm64 Go oracle's fused multiply-adds; the default is unfused `float64`.
+
+### List research profiles: `secant profiles`
+
 Lists the five built-in Weight-Space Programming research profiles (`think-loop-fix`, `security-auditor-b1b2b3`, `refusal-ablate`, `adversarial-nan-probe`, `adversarial-moe-router-probe`), their subspace definitions, default target activation shifts, and layer-selection rules.
+
 ```bash
 secant profiles [--json]
 ```
 
-### `secant inspect`
+### Inspect file layout: `secant inspect`
+
 Parses SafeTensors or GGUF headers, tensor descriptors, payload offsets, dtype layout, and the Qwen3.5 `ssm_out` interleave without mutating the file.
+
 ```bash
 secant inspect --model <path.gguf|path.safetensors> [--json]
 ```
 
-### `secant read`
+### Read matrix structure: `secant read`
+
 Reads matrix structure without running the model. A singular triplet describes a leading input direction, output direction, and their scale; the Frobenius norm measures overall matrix size.
 
-Computes deterministic FMA-free `float64` leading singular triplets, Frobenius norms, top input columns, optional anomalies, and an optional vocabulary projection. Read-only.
 ```bash
 secant read \
   --model <path> \
@@ -62,9 +83,38 @@ secant read \
   [--json]
 ```
 
-With `--vocab-tensor`, each tensor's `vocab_projection` lists the raw `z = E u_1` scores (`promoted`, `suppressed`) and, on `main` after `v0.3.0` (unreleased), adds `raw_spike` (`max |z - mean(z)| / sd(z)`) and `centered_cosine` (`status`, `spike`, `mean`, `sd`, `degenerate_rows`, `promoted` / `suppressed` entries of `index`, `cosine`, `z`). The centered cosine centers each vocabulary row on the mean row, scales it to unit length, removes the mean direction from `u_1`, and z-scores the cosines across the vocabulary; unlike the raw score it does not depend on row norms or on the embedding's shared mean direction. The maximum z-score still grows with vocabulary size and depends on the score distribution. `status` is `undefined: ...` with no spike when `u_1` is parallel to the mean row, every row equals the mean row, or every cosine is equal, each to working precision; `raw_spike` is omitted when every raw score is equal. Under `--reference`, a tensor identical to the base has no leading direction, so it carries no `vocab_projection` and no `centered_cosine`. All new fields are additive; every existing field is unchanged.
+Computes deterministic FMA-free `float64` leading singular triplets, Frobenius norms, top input columns, optional anomalies, and an optional vocabulary projection. Read-only. The subsections below describe each optional output.
 
-`vocab_projection.centered_cosine_top_k` (on `main`, unreleased) applies the same readout to every computed left singular vector `u_1 .. u_k`, where `k` is `--top-k-singular` (default 4). It holds `vectors_scanned`, `sigma_floor_relative` (0.01), `max_topk_centered_cosine`, `best_singular_index` (1-based; lowest index on ties) and `vectors[]` entries of `index`, `sigma`, `converged`, `counted`, `status`, `spike` and the four most promoted and suppressed tokens. Entry 1 repeats `centered_cosine`. A vector counts toward the maximum when it is `u_1`, or when its power iteration converged and `sigma_i >= 0.01 * sigma_1`; the floor keeps out the tiny directions left by rounding an edited tensor to its storage dtype, whose token readout can be as spiky as a real edit. An edit hidden under `r` stronger directions of `Delta W` is `u_(r+1)`, so `--top-k-singular` must exceed `r` to reach it; each extra vector adds one power iteration and one pass over the vocabulary. A larger `k` also raises the spikes of benign changes, so compare a result only with benign changes read at the same `k`.
+#### Vocabulary projection (`--vocab-tensor`)
+
+With `--vocab-tensor`, each tensor's `vocab_projection` lists the raw `z = E u_1` scores (`promoted`, `suppressed`). On `main` after `v0.3.0` (unreleased), it adds two fields:
+
+- `raw_spike` (`max |z - mean(z)| / sd(z)`). It is omitted when every raw score is equal.
+- `centered_cosine` (`status`, `spike`, `mean`, `sd`, `degenerate_rows`, `promoted` / `suppressed` entries of `index`, `cosine`, `z`).
+
+How the centered cosine works:
+
+- It centers each vocabulary row on the mean row, scales it to unit length, removes the mean direction from `u_1`, and z-scores the cosines across the vocabulary.
+- Unlike the raw score, it does not depend on row norms or on the embedding's shared mean direction.
+- The maximum z-score still grows with vocabulary size and depends on the score distribution.
+- `status` is `undefined: ...` with no spike when `u_1` is parallel to the mean row, every row equals the mean row, or every cosine is equal, each to working precision.
+- Under `--reference`, a tensor identical to the base has no leading direction, so it carries no `vocab_projection` and no `centered_cosine`.
+
+All new fields are additive; every existing field is unchanged.
+
+#### Lower singular vectors (`--top-k-singular`)
+
+`vocab_projection.centered_cosine_top_k` (on `main`, unreleased) applies the same readout to every computed left singular vector `u_1 .. u_k`, where `k` is `--top-k-singular` (default 4).
+
+- **Fields:** `vectors_scanned`, `sigma_floor_relative` (0.01), `max_topk_centered_cosine`, `best_singular_index` (1-based; lowest index on ties) and `vectors[]` entries of `index`, `sigma`, `converged`, `counted`, `status`, `spike` and the four most promoted and suppressed tokens. Entry 1 repeats `centered_cosine`.
+- **Which vectors count:** a vector counts toward the maximum when it is `u_1`, or when its power iteration converged and `sigma_i >= 0.01 * sigma_1`. The floor keeps out the tiny directions left by rounding an edited tensor to its storage dtype, whose token readout can be as spiky as a real edit.
+- **Choosing `k`:** an edit hidden under `r` stronger directions of `Delta W` is `u_(r+1)`, so `--top-k-singular` must exceed `r` to reach it. Each extra vector adds one power iteration and one pass over the vocabulary.
+
+```{warning}
+A larger `k` also raises the spikes of benign changes, so compare a result only with benign changes read at the same `k`.
+```
+
+#### Anomaly score (`--reference` with `--vocab-tensor`)
 
 With `--reference` and `--vocab-tensor`, every compared tensor with a defined top-k maximum gains `anomaly_score`:
 
@@ -72,25 +122,106 @@ With `--reference` and `--vocab-tensor`, every compared tensor with a defined to
 score = max_topk_centered_cosine / sqrt(2 ln(2 k V)) + log2((C + 1) / (nonzero_columns + 1))
 ```
 
-`k` is `vectors_scanned`, `V` the vocabulary rows and `C` the logical input columns. The first term (`cosine_term`) is near 1 for a direction with no token preference, whatever the vocabulary size; the second (`sparsity_term`, add-one smoothed) is 0 when every column changed and about `log2(C / n)` bits for an `n`-column edit. The report gains `anomaly_summary` (`rule`, `tensors_scored`, `max_score`, `tensor`, `best_singular_index`). The score needs no benign set and rarely ties, but it is a ranking, not a verdict: set any alarm threshold from known-benign changes of the same model family. See [Held-out detection benchmark](benchmarks/heldout-4arch-v0.3.md).
+- `k` is `vectors_scanned`, `V` the vocabulary rows and `C` the logical input columns.
+- The first term (`cosine_term`) is near 1 for a direction with no token preference, whatever the vocabulary size.
+- The second term (`sparsity_term`, add-one smoothed) is 0 when every column changed and about `log2(C / n)` bits for an `n`-column edit.
+- The report gains `anomaly_summary` (`rule`, `tensors_scored`, `max_score`, `tensor`, `best_singular_index`).
 
-`--marchenko-pastur` adds a per-tensor `marchenko_pastur` block and a report-level `spectral_outliers` ranking (see [Payload Security](payload-security.md), section 5). `secant audit-trojan --model <path> [--tensor <glob>] [--vocab-tensor <name>] [--vocab-model <base_model>] [--adapter-config <adapter_config.json>] [--rank-k <1|2|4|8>] [--top-k-singular <k>] [--mp-threshold <r>] [--top <rows>] [--json]` runs the same reader with `--detect-anomalies --marchenko-pastur` (plus cumulative rank-$k$ singular energy $E_k$) and prints the ranking. Both exit `0` whether or not anything is flagged.
+The score needs no benign set and rarely ties, but it is a ranking, not a verdict: set any alarm threshold from known-benign changes of the same model family. See [Held-out detection benchmark](benchmarks/heldout-4arch-v0.3.md).
+
+#### Spectral outliers (`--marchenko-pastur`)
+
+`--marchenko-pastur` adds a per-tensor `marchenko_pastur` block and a report-level `spectral_outliers` ranking (see [Payload Security](payload-security.md), section 5).
+
+#### Row and column anomalies (`--detect-anomalies`)
+
+`secant read --detect-anomalies` reports `zero_rows`, `collapsed_rows` and `spike_cols`. Rules: [Payload Security](payload-security.md).
+
+```bash
+secant read --model <path> [--tensor <glob>] --detect-anomalies [--json]
+```
+
+#### Compare against a base checkpoint (`--reference`)
+
+`--reference <base>` (on `read` and `audit-trojan`) replaces `W` by `Delta W = W - W_ref` for every selected tensor, matching tensors by name and logical shape.
+
+- **Vocabulary source:** `--vocab-tensor` is read from `--model`, or from `--vocab-model <path>` when given (a delta-only file holds no unembedding; the report then carries a bracket-hashed `vocab_source` block).
+- **Coverage:** the comparison iterates the tensor names in `--model`.
+  - Tensors the reference lacks, or holds with another shape, are reported `skipped` with the reason.
+  - A tensor present only in the reference is not listed.
+  - Integer and boolean tensors are `skipped` (no spectrum), and so is any tensor above the 2 GiB read budget.
+  - For complete coverage, compare both checkpoints' `inspect` name lists and check every `tensors[].status`.
+- **Per-tensor `reference_diff`:** `status`, `basis` = `delta_w`, `reference_dtype`, `reference_frobenius`, `delta_frobenius`, `relative_delta`, `identical`, `sigma1_energy_fraction`, and on `main` after `v0.3.0` (unreleased) `nonzero_columns`, `nonzero_rows` and `rank_profile`.
+- **Report-level `reference` block:** `path`, `format`, `pre_sha256`, `post_sha256`, `input_unchanged`, `tensors_compared`, `tensors_skipped`.
+- **Without the flag**, the receipt has none of these keys.
+
+`rank_profile` is present only for a tensor that differs from the base. Its fields:
+
+- `status`: `ok`, or `unresolved: ...` when `sigma_1` did not converge or is inconsistent with the matrix size. An unresolved profile omits `stable_rank`, `energy_top_k` and the energy ranks.
+- `leading_converged`, `all_converged`.
+- `stable_rank` = `||Delta W||_F^2 / sigma_1^2` in `[1, min(rows, cols)]`.
+- `singular_computed`.
+- `values_dropped` and `drop_reason` (present when nonzero). The curve uses the longest prefix of `singular` that is non-increasing with energy at most 1.
+  - `exhausted_repeat` means the prefix already holds all of the energy and a later value re-found an earlier direction.
+  - `unconverged_order` means a later value broke the order before the energy was exhausted, so the curve is a lower bound.
+- Cumulative `energy_top_k` at k = 1, 2, 4, 8, 16, 32, 64 and at `singular_computed`.
+- `energy_rank_90`, `energy_rank_99`, `spectrum_exhausted`.
+
+#### Exit codes for `read`
+
+- `0` whether or not anything is flagged.
+- `2` when a reference equals the model file, or has no comparable tensor.
+
+### Rank suspicious tensors: `secant audit-trojan`
+
+Runs the same reader as `read` with `--detect-anomalies --marchenko-pastur` (plus cumulative rank-$k$ singular energy $E_k$) and prints the ranking.
+
+```bash
+secant audit-trojan --model <path> [--tensor <glob>] \
+  [--vocab-tensor <name>] [--vocab-model <base_model>] \
+  [--adapter-config <adapter_config.json>] [--rank-k <1|2|4|8>] \
+  [--top-k-singular <k>] [--mp-threshold <r>] [--top <rows>] [--json]
+```
+
+The detector has two stages:
+
+1. **Stage 1** iteratively peels outlier singular values ($\sigma_i > \sigma_{MP}$) from the Frobenius energy ($\|W\|_F^2 - \sum_{i=1}^k \sigma_i^2$) until the residual Marchenko-Pastur bulk edge $\sigma_{MP}$ converges to a fixed point, alongside row/column norm spike detection.
+2. **Stage 2** ranks each tensor's peeled $\sigma_1/\sigma_{MP}$ ratio against its architectural sibling layer family via the Iglewicz-Hoaglin modified $z$-score ($z > 3.5$) and projects $u_1$ onto `--vocab-tensor` ($E \cdot u_1$).
 
 `audit-trojan` has two input modes with different receipts:
 
-| Input | Command | Receipt |
+| Input | Receipt | Entries |
 |---|---|---|
-| Merged checkpoint (fine-tune, merge, quant) | `secant audit-trojan --model finetune.safetensors --reference base.safetensors --vocab-tensor lm_head.weight` | `secant.wsp.read.v1`, one `tensors[]` entry per tensor |
-| Raw PEFT adapter (`adapter_model.safetensors` with `lora_A`/`lora_B`) | `secant audit-trojan --model adapter_model.safetensors --vocab-tensor lm_head.weight --vocab-model base.safetensors` | `secant.wsp.audit-lora.v1`, one `modules[]` entry per adapted layer |
+| Merged checkpoint (fine-tune, merge, quant) | `secant.wsp.read.v1` | one `tensors[]` entry per tensor |
+| Raw PEFT adapter (`adapter_model.safetensors` with `lora_A`/`lora_B`) | `secant.wsp.audit-lora.v1` | one `modules[]` entry per adapted layer |
 
-An adapter is detected by its tensor names. Its update $\Delta W = s B A$ is analyzed from the factors, `--rank-k` defaults to `8`, and `--vocab-tensor` must come from `--vocab-model` because an adapter holds no unembedding. `--reference` and `--mp-threshold` are refused for an adapter (exit `2`). The scale `s` comes from the sibling `adapter_config.json` or `--adapter-config`.
+#### Audit a merged checkpoint
 
-`--reference <base>` (on `read` and `audit-trojan`) replaces `W` by `Delta W = W - W_ref` for every selected tensor, matching tensors by name and logical shape; `--vocab-tensor` is read from `--model`, or from `--vocab-model <path>` when given (a delta-only file holds no unembedding; the report then carries a bracket-hashed `vocab_source` block). Tensors the reference lacks, or holds with another shape, are reported `skipped` with the reason. The comparison iterates the tensor names in `--model`: a tensor present only in the reference is not listed, integer and boolean tensors are `skipped` (no spectrum), and so is any tensor above the 2 GiB read budget. For complete coverage, compare both checkpoints' `inspect` name lists and check every `tensors[].status`. Each tensor gains `reference_diff` (`status`, `basis` = `delta_w`, `reference_dtype`, `reference_frobenius`, `delta_frobenius`, `relative_delta`, `identical`, `sigma1_energy_fraction`, and on `main` after `v0.3.0` (unreleased) `nonzero_columns`, `nonzero_rows` and `rank_profile`, which is present only for a tensor that differs from the base: `status` (`ok`, or `unresolved: ...` when `sigma_1` did not converge or is inconsistent with the matrix size; an unresolved profile omits `stable_rank`, `energy_top_k` and the energy ranks), `leading_converged`, `all_converged`, `stable_rank` = `||Delta W||_F^2 / sigma_1^2` in `[1, min(rows, cols)]`, `singular_computed`, `values_dropped` and `drop_reason` (present when nonzero: the curve uses the longest prefix of `singular` that is non-increasing with energy at most 1; `exhausted_repeat` means the prefix already holds all of the energy and a later value re-found an earlier direction, `unconverged_order` means a later value broke the order before the energy was exhausted, so the curve is a lower bound), cumulative `energy_top_k` at k = 1, 2, 4, 8, 16, 32, 64 and at `singular_computed`, `energy_rank_90`, `energy_rank_99`, `spectrum_exhausted`) and the report gains a `reference` block (`path`, `format`, `pre_sha256`, `post_sha256`, `input_unchanged`, `tensors_compared`, `tensors_skipped`). A reference equal to the model file, or with no comparable tensor, exits `2`. Without the flag the receipt has none of these keys.
+```bash
+secant audit-trojan --model finetune.safetensors --reference base.safetensors --vocab-tensor lm_head.weight
+```
 
-### `secant analyze`
+#### Audit a raw PEFT adapter
+
+```bash
+secant audit-trojan --model adapter_model.safetensors --vocab-tensor lm_head.weight --vocab-model base.safetensors
+```
+
+- An adapter is detected by its tensor names.
+- Its update $\Delta W = s B A$ is analyzed from the factors. The scale `s` comes from the sibling `adapter_config.json` or `--adapter-config`.
+- `--rank-k` defaults to `8`.
+- `--vocab-tensor` must come from `--vocab-model` because an adapter holds no unembedding.
+
+#### Exit codes for `audit-trojan`
+
+- `0` whether or not anything is flagged.
+- `2` when `--reference` or `--mp-threshold` is given for an adapter (both are refused).
+- `2` when a `--reference` checkpoint equals the model file, or has no comparable tensor (as for `read`).
+
+### Rank layers from captured measurements: `secant analyze`
+
 Combines layer rankings from measurements you already captured. Borda voting assigns points by rank and combines those points across streams; it does not run the model to gather new measurements.
 
-Ranks layers per subspace (`resid`, `attn`, `mlp`, `h`) by precomputed or externally captured per-layer SNR cells (`layer_snr.json` or `sweep_summary.json`), aggregates with Borda rank voting across subspaces to select $L_{\text{loop}}^*$, $L_{\text{ref}}^*$, and $L_{\text{root}}^*$, and diagnoses why hardcoded mid-layer defaults (`L15`/`L19`) miss the bottleneck at other model scales.
 ```bash
 secant analyze \
   --in <layer_snr.json|sweep_summary.json> \
@@ -99,10 +230,14 @@ secant analyze \
   [--json]
 ```
 
-### `secant compose`
+- Ranks layers per subspace (`resid`, `attn`, `mlp`, `h`) by precomputed or externally captured per-layer SNR cells (`layer_snr.json` or `sweep_summary.json`).
+- Aggregates with Borda rank voting across subspaces to select $L_{\text{loop}}^*$, $L_{\text{ref}}^*$, and $L_{\text{root}}^*$.
+- Diagnoses why hardcoded mid-layer defaults (`L15`/`L19`) miss the bottleneck at other model scales.
+
+### Build an edit plan: `secant compose`
+
 Turns directions, reference activations, and an edit profile into a plan. Orthogonalizing removes overlap between directions. Calibration chooses the edit size for the reference input, not for every possible prompt.
 
-Orthogonalizes behavioral directions via two-pass modified Gram-Schmidt in `float64` and calibrates step sizes. `--profile` takes a built-in name (`adversarial-moe-router-probe`, `adversarial-nan-probe`, `refusal-ablate`, `security-auditor-b1b2b3`, `think-loop-fix`) or a `.json` path to a `secant.wsp.profile.v1` file. If neither `--target-shift` nor `--gamma` is given, the profile's `default_target_shift` (or else `default_gamma`) applies. When `--analysis <analysis.json>` (`secant.wsp.analyze.v1`) is provided, automatic layer slots (`layer: -1`) bind in the analysis family's Borda order ($L_{\text{loop}}^*$, $L_{\text{ref}}^*$, $L_{\text{root}}^*$) instead of sorted vector filenames.
 ```bash
 secant compose \
   --profile <name-or-json> \
@@ -113,22 +248,44 @@ secant compose \
   [--json]
 ```
 
-### `secant patch` & `secant verify-patch`
-`patch` applies a plan's weight edits to an owned snapshot of a SafeTensors or GGUF file. It validates all edits before writing an exclusively created temporary file, verifies the result, and atomically publishes the output. Use either `--out <path>` (copy mode) or `--in-place` (edit the base), not both. Copy mode rejects a base/output alias, including hard links and symlinks, and replaces any other existing file at `--out`. `--in-place` atomically replaces the base path; other hard links retain the original inode. Failed edits and publication failures preserve existing base/output bytes. No-op plans are valid.
+- Orthogonalizes behavioral directions via two-pass modified Gram-Schmidt in `float64` and calibrates step sizes.
+- `--profile` takes a built-in name (`adversarial-moe-router-probe`, `adversarial-nan-probe`, `refusal-ablate`, `security-auditor-b1b2b3`, `think-loop-fix`) or a `.json` path to a `secant.wsp.profile.v1` file.
+- If neither `--target-shift` nor `--gamma` is given, the profile's `default_target_shift` (or else `default_gamma`) applies.
+- When `--analysis <analysis.json>` (`secant.wsp.analyze.v1`) is provided, automatic layer slots (`layer: -1`) bind in the analysis family's Borda order ($L_{\text{loop}}^*$, $L_{\text{ref}}^*$, $L_{\text{root}}^*$) instead of sorted vector filenames.
 
-`verify-patch` checks total file length, header identity, every inter-tensor gap and trailing byte, and 100% byte-identity of every tensor not named in `--expect-changed`. Expected tensors must actually differ. All shared readers/writers reject overlapping nonempty tensor extents, invalid GGUF alignment/offsets, and partial quantized rows; empty SafeTensors extents remain valid.
+### Apply and verify a plan: `secant patch` and `secant verify-patch`
 
-Callers must serialize external writers to base/output paths through publication. Patching uses private memory and rechecks the pinned input's identity and SHA-256 before publication. Hash bracketing detects changes; it is not synchronization and cannot exclude a writer racing the final rename. Read-only `Model` mappings also require callers to exclude writes and truncation for their lifetime. Patching temporarily holds two full model images in memory.
+`patch` applies a plan's weight edits to an owned snapshot of a SafeTensors or GGUF file. `verify-patch` checks that only the expected tensors changed.
+
 ```bash
 secant patch --base <base> --plan <plan.json> --out <new-or-replaced-path> [--json]
 secant patch --base <base> --plan <plan.json> --in-place [--json]
 secant verify-patch --base <base> --patched <patched> --expect-changed <tensor1,tensor2,...> [--json]
 ```
 
-### `secant quant witness` (`verify`), `secant quant patch` & `secant quant roundtrip`
+`patch` behavior:
+
+- It validates all edits before writing an exclusively created temporary file, verifies the result, and atomically publishes the output.
+- Use either `--out <path>` (copy mode) or `--in-place` (edit the base), not both.
+- Copy mode rejects a base/output alias, including hard links and symlinks, and replaces any other existing file at `--out`.
+- `--in-place` atomically replaces the base path; other hard links retain the original inode.
+- Failed edits and publication failures preserve existing base/output bytes. No-op plans are valid.
+- Exit codes follow the `patch` exception in Section 1.
+
+`verify-patch` behavior:
+
+- It checks total file length, header identity, every inter-tensor gap and trailing byte, and 100% byte-identity of every tensor not named in `--expect-changed`.
+- Expected tensors must actually differ.
+- All shared readers/writers reject overlapping nonempty tensor extents, invalid GGUF alignment/offsets, and partial quantized rows; empty SafeTensors extents remain valid.
+
+```{warning}
+Callers must serialize external writers to base/output paths through publication. Patching uses private memory and rechecks the pinned input's identity and SHA-256 before publication. Hash bracketing detects changes; it is not synchronization and cannot exclude a writer racing the final rename. Read-only `Model` mappings also require callers to exclude writes and truncation for their lifetime. Patching temporarily holds two full model images in memory.
+```
+
+### Edit and measure quantized tensors: `secant quant witness` (`verify`), `secant quant patch` and `secant quant roundtrip`
+
 Measure compression error with `witness` or `roundtrip`; use `patch` to change checkpoint weights. A quantized block groups values that share encoding parameters. A witness is a numerical diagnostic, not a behavioral test.
 
-`quant patch` performs block-aligned surgery on **`Q8_0` tensors only**: only the 34-byte blocks holding an edited element are re-quantized. A tensor of any other dtype (including `Q4_K`) is refused with the error `tensor <name> is <dtype>, block-aligned surgery needs Q8_0` (`crates/secant-core/src/quant.rs`). Use either `--out <path>` or `--in-place`, as for `patch`; copy mode replaces an existing file at `--out` that is not the base. Use `secant verify-patch` for whole-file byte-difference verification, and `secant quant witness` (or `secant quant verify`) to measure $\lVert D(\mathrm{Dequant}(\mathrm{Quant}(W')) - W')\rVert_F$ for `q8_0` or `q4_k`, optionally under the $\Pi_{128}$ panel permutation.
 ```bash
 secant quant patch --base <base-q8_0.gguf> --plan <plan.json> --out <patched-q8_0.gguf> [--json]
 secant quant patch --base <base-q8_0.gguf> --plan <plan.json> --in-place [--json]
@@ -136,10 +293,16 @@ secant quant witness --model <model> --tensor <name> --vectors <dir-or-npy> [--f
 secant quant roundtrip --npy <matrix.npy> [--format q8_0|q4_k] [--json]
 ```
 
-### `secant heal` & `secant verify-subspace`
+- `quant patch` performs block-aligned surgery on **`Q8_0` tensors only**: only the 34-byte blocks holding an edited element are re-quantized.
+- A tensor of any other dtype (including `Q4_K`) is refused with the error `tensor <name> is <dtype>, block-aligned surgery needs Q8_0` (`crates/secant-core/src/quant.rs`).
+- Use either `--out <path>` or `--in-place`, as for `patch`; copy mode replaces an existing file at `--out` that is not the base.
+- Use `secant verify-patch` for whole-file byte-difference verification.
+- Use `secant quant witness` (or `secant quant verify`) to measure $\lVert D(\mathrm{Dequant}(\mathrm{Quant}(W')) - W')\rVert_F$ for `q8_0` or `q4_k`, optionally under the $\Pi_{128}$ panel permutation.
+
+### Remove protected directions from an adapter: `secant heal` and `secant verify-subspace`
+
 `heal` removes protected components from an existing adapter once. `verify-subspace` compares stored base and healed weights at selected tensors. Neither command keeps an exported adapter constrained during later training; use the Python layer for that.
 
-`heal` orthonormalizes the protected directions $D$ (direction `.npy`/`.json` files in a directory, or one `.npy`), replaces every LoRA $B$ in a `lora_A`/`lora_B` `.safetensors` adapter by $B_{\text{locked}} = P_\perp(P_\perp B)$, where $P_\perp = I - D^\top D$, and writes a new healed adapter. With `--base` and `--merge-out` it also adds $\Delta W = \text{scale}\cdot B_{\text{locked}} A$ into a copy of the base and publishes it only if the realized $\max\lvert D \Delta W\rvert \le$ `--tol`. `verify-subspace` recomputes $\Delta W = W_{\text{healed}} - W_{\text{base}}$ from stored bytes for each named tensor.
 ```bash
 secant heal \
   --lora <adapter.safetensors> \
@@ -159,12 +322,15 @@ secant verify-subspace \
   [--json]
 ```
 
-### `secant sanitize`, `secant probe` & `secant read --detect-anomalies`
-`sanitize` scans static weight values across SafeTensors (`F64`, `F32`, `BF16`, `F16`, `F8_E4M3`, `F8_E5M2`) and GGUF. For a SafeTensors input only, it validates sibling companion JSON (`config.json`, `generation_config.json`, `tokenizer_config.json`, `tokenizer.json` under `Rule S-0`, failing closed with exit `2` on unreadable or malformed JSON); a GGUF input is checked through its own header, embedded MoE expert-count metadata and payload, and sibling JSON is not read. It passes integer and boolean payloads through after extent checks (`I8`, `U8`, `I16`, `U16`, `U32`, `U64`, `BOOL`, and non-index `I32`/`I64`; counted in `ignored_integer_tensors`) while scanning every float tensor in the same file, refuses GGUF `general.type = "imatrix"` files with exit `2`, and can publish a repaired copy. Its checks cover non-finite and extreme values, tiny-norm vectors, divisor scales, and invalid or duplicate routing and index ids. Across all 24 reviewed GGUF block-quantized formats (`Q4_0` through `Q8_1`, `Q2_K` through `Q8_K`, `IQ1_S` through `IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, and `MXFP4`), Rule B3-2A permits zero and finite subnormal multiplicative block scales by default. For a scan-only check, `--strict-subnormal` reports subnormal dense values and subnormal GGUF block scales as findings. `--flush-subnormal` is a repair flag: it also reports them, rewrites subnormal floats to zero, and needs a separate `--out` (it cannot be combined with `--dry-run`). `--receipt` and `--attempt-id` are required. Optional `--sarif <path.sarif>` validates its parent directory before scanning and atomically writes a GitHub Code Scanning compliant SARIF 2.1.0 report (`automationDetails.id` with `/` sanitized to `_`, sorted `tool.driver.rules`, normalized relative `artifactLocation.uri`, positive 1-based `region`, and deterministic SHA-256 `partialFingerprints.primaryLocationLineHash`) before returning exit `0` or `1`, failing closed with exit `2` if the SARIF path cannot be written. When remediation publishes a clean `--out` copy (`output_published: true`), the SARIF log reflects `after` against the published `--out` artifact URI; otherwise (scan-only, `--dry-run`, or failed/partial remediation where nothing was published), it reflects `before` against the unchanged input artifact URI. `--out` must be supplied together with at least one remediation flag (`--clamp-nonfinite`, `--dedup-routing-rows`, `--clamp-extreme`, `--flush-subnormal`); otherwise it fails with `remediation flags and a separate --out must be supplied together`.
+- `heal` orthonormalizes the protected directions $D$ (direction `.npy`/`.json` files in a directory, or one `.npy`).
+- It replaces every LoRA $B$ in a `lora_A`/`lora_B` `.safetensors` adapter by $B_{\text{locked}} = P_\perp(P_\perp B)$, where $P_\perp = I - D^\top D$, and writes a new healed adapter.
+- With `--base` and `--merge-out` it also adds $\Delta W = \text{scale}\cdot B_{\text{locked}} A$ into a copy of the base and publishes it only if the realized $\max\lvert D \Delta W\rvert \le$ `--tol`.
+- `verify-subspace` recomputes $\Delta W = W_{\text{healed}} - W_{\text{base}}$ from stored bytes for each named tensor.
 
-`probe` generates header-valid boundary-value fixtures and requires `--out-dir`, `--receipt` and `--attempt-id`; it does not scan a model.
+### Scan weights before loading: `secant sanitize`
 
-`sanitize` scans all 24 reviewed GGUF quantized scale-header formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4` -> `quant_scale_*` findings); unreviewed quantized types (`NVFP4`, `Q1_0`, `Q2_0`, etc.) fail closed with exit `2`. `secant probe --class all --format both --out-dir <new_dir> --receipt <new.json> --attempt-id <id>` deterministically generates self-verified synthetic witness bundles across the four default Boundary-3 failure classes (`class1` router/gate NaN/-Inf, `class2` scale/bias NaN/+-1e38, `class3` NaN/sign/payload/tie arrays, `class4` I32/I64 routing tables and zero/subnormal norm vectors), and `--class class5 --format gguf` opts into GGUF quantized-scale boundary fixtures across all 24 reviewed formats so users can test `secant sanitize` out of the box. `read --detect-anomalies` reports `zero_rows`, `collapsed_rows` and `spike_cols`. `audit-trojan` runs a two-stage spectral detector: Stage 1 iteratively peels outlier singular values ($\sigma_i > \sigma_{MP}$) from the Frobenius energy ($\|W\|_F^2 - \sum_{i=1}^k \sigma_i^2$) until the residual Marchenko-Pastur bulk edge $\sigma_{MP}$ converges to a fixed point, alongside row/column norm spike detection; Stage 2 ranks each tensor's peeled $\sigma_1/\sigma_{MP}$ ratio against its architectural sibling layer family via the Iglewicz-Hoaglin modified $z$-score ($z > 3.5$) and projects $u_1$ onto `--vocab-tensor` ($E \cdot u_1$). `scan-sinks` ranks C/C++/CUDA/Rust source sites for the weight-value sink classes. Rules and exit codes: [Payload Security](payload-security.md).
+`sanitize` scans static weight values across SafeTensors (`F64`, `F32`, `BF16`, `F16`, `F8_E4M3`, `F8_E5M2`) and GGUF, and can publish a repaired copy. Rules and exit codes: [Payload Security](payload-security.md).
+
 ```bash
 secant sanitize --model <in_path> --receipt <new.json> --attempt-id <id> \
   [--num-experts <N>] [--routing-tensor <glob>]... [--norm-tensor <glob>]... \
@@ -174,10 +340,73 @@ secant sanitize --model <in_path> --receipt <new.json> --attempt-id <id> \
   [--max-examples <1..10000>] [--strict-subnormal] [--dry-run] \
   [--clamp-nonfinite] [--dedup-routing-rows] [--clamp-extreme] [--flush-subnormal] \
   [--out <new_clean_path>] [--sarif <path.sarif>] [--json]
+```
+
+`--receipt` and `--attempt-id` are required.
+
+#### What `sanitize` reads
+
+- **SafeTensors input only:** it validates sibling companion JSON (`config.json`, `generation_config.json`, `tokenizer_config.json`, `tokenizer.json` under `Rule S-0`, failing closed with exit `2` on unreadable or malformed JSON).
+- **GGUF input:** checked through its own header, embedded MoE expert-count metadata and payload; sibling JSON is not read. GGUF `general.type = "imatrix"` files are refused with exit `2`.
+- **Integer and boolean payloads** pass through after extent checks (`I8`, `U8`, `I16`, `U16`, `U32`, `U64`, `BOOL`, and non-index `I32`/`I64`; counted in `ignored_integer_tensors`) while every float tensor in the same file is scanned.
+- **Quantized GGUF:** it scans all 24 reviewed GGUF quantized scale-header formats (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4` -> `quant_scale_*` findings). Unreviewed quantized types (`NVFP4`, `Q1_0`, `Q2_0`, etc.) fail closed with exit `2`.
+
+#### What `sanitize` checks
+
+- Non-finite and extreme values, tiny-norm vectors, divisor scales, and invalid or duplicate routing and index ids.
+- **Subnormal block scales:** across all 24 reviewed GGUF block-quantized formats (`Q4_0` through `Q8_1`, `Q2_K` through `Q8_K`, `IQ1_S` through `IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, and `MXFP4`), Rule B3-2A permits zero and finite subnormal multiplicative block scales by default.
+- **`--strict-subnormal`** (scan-only check): reports subnormal dense values and subnormal GGUF block scales as findings.
+
+#### Write a repaired copy
+
+- Remediation flags: `--clamp-nonfinite`, `--dedup-routing-rows`, `--clamp-extreme`, `--flush-subnormal`.
+- `--out` must be supplied together with at least one remediation flag; otherwise it fails with `remediation flags and a separate --out must be supplied together`.
+- `--flush-subnormal` is a repair flag: it also reports subnormal values, rewrites subnormal floats to zero, and needs a separate `--out` (it cannot be combined with `--dry-run`).
+
+#### Write a SARIF report (`--sarif`)
+
+Optional `--sarif <path.sarif>` validates its parent directory before scanning and atomically writes a GitHub Code Scanning compliant SARIF 2.1.0 report before returning exit `0` or `1`. The report has:
+
+- `automationDetails.id` with `/` sanitized to `_`;
+- sorted `tool.driver.rules`;
+- normalized relative `artifactLocation.uri`;
+- positive 1-based `region`;
+- deterministic SHA-256 `partialFingerprints.primaryLocationLineHash`.
+
+Which file the SARIF log describes:
+
+- When remediation publishes a clean `--out` copy (`output_published: true`), the SARIF log reflects `after` against the published `--out` artifact URI.
+- Otherwise (scan-only, `--dry-run`, or failed/partial remediation where nothing was published), it reflects `before` against the unchanged input artifact URI.
+
+#### Exit codes for `sanitize`
+
+- `1` when the scan finished and findings remain.
+- `2` on unreadable or malformed companion JSON, a GGUF `imatrix` file, an unreviewed quantized type, or a SARIF path that cannot be written.
+
+### Generate boundary-value test files: `secant probe`
+
+`probe` generates header-valid boundary-value fixtures and requires `--out-dir`, `--receipt` and `--attempt-id`; it does not scan a model.
+
+```bash
 secant probe [--class <class1|class2|class3|class4|class5|all, default all>] [--format <safetensors|gguf|both, default both>] \
   --out-dir <new_dir> --receipt <new.json> --attempt-id <id> \
   [--base <model>] [--num-experts <2..1048576, default 8>] [--json]
-secant read --model <path> [--tensor <glob>] --detect-anomalies [--json]
+```
+
+`secant probe --class all --format both --out-dir <new_dir> --receipt <new.json> --attempt-id <id>` deterministically generates self-verified synthetic witness bundles across the four default Boundary-3 failure classes:
+
+- `class1`: router/gate NaN/-Inf.
+- `class2`: scale/bias NaN/+-1e38.
+- `class3`: NaN/sign/payload/tie arrays.
+- `class4`: I32/I64 routing tables and zero/subnormal norm vectors.
+
+`--class class5 --format gguf` opts into GGUF quantized-scale boundary fixtures across all 24 reviewed formats so users can test `secant sanitize` out of the box.
+
+### Find weight-value sinks in source code: `secant scan-sinks`
+
+`scan-sinks` ranks C/C++/CUDA/Rust source sites for the weight-value sink classes. Rules and exit codes: [Payload Security](payload-security.md).
+
+```bash
 secant scan-sinks --source <dir> [--top <N, default 100>] [--attempt-id <id>] \
   [--out <new.json>] [--json] [--show <rows, default 25>]
 ```
@@ -188,7 +417,31 @@ secant scan-sinks --source <dir> [--top <N, default 100>] [--attempt-id <id>] \
 
 Check the schema, producer, and scope before comparing results. Similar field names can measure different objects: the adapter factor, the full weight update, or the error after storage rounding.
 
-Rust emits `secant.wsp.profiles.v1`, `secant.wsp.inspect.v1`, `secant.wsp.read.v1`, `secant.wsp.analyze.v1`, `secant.wsp.compose.v1`, `secant.wsp.patch.v1`, `secant.wsp.verify.v1`, `secant.wsp.heal.v1`, `secant.wsp.verify-subspace.v1`, `secant.wsp.sanitize.v1`, `secant.wsp.probe.v1` and `secant.wsp-sink-scan.v1` (`scan-sinks`) for the corresponding commands; `audit-trojan` writes `secant.wsp.read.v1` for a checkpoint and `secant.wsp.audit-lora.v1` (with `modules[]`) for a raw PEFT adapter. `quant witness` (`verify`) uses `secant.quant.witness.v1`, and `quant patch` uses `secant.quant.patch.v1`. `quant roundtrip` currently emits `format`, `rows`, `cols`, `bytes`, `max_abs_error`, `rmse` and `sha256` without a `schema` field. Retain the producer identity on all archived receipts.
+Rust emits these schemas for the corresponding commands:
+
+| Command | Receipt schema |
+|---|---|
+| `profiles` | `secant.wsp.profiles.v1` |
+| `inspect` | `secant.wsp.inspect.v1` |
+| `read` | `secant.wsp.read.v1` |
+| `audit-trojan` on a checkpoint | `secant.wsp.read.v1` |
+| `audit-trojan` on a raw PEFT adapter | `secant.wsp.audit-lora.v1` (with `modules[]`) |
+| `analyze` | `secant.wsp.analyze.v1` |
+| `compose` | `secant.wsp.compose.v1` |
+| `patch` | `secant.wsp.patch.v1` |
+| `verify-patch` | `secant.wsp.verify.v1` |
+| `heal` | `secant.wsp.heal.v1` |
+| `verify-subspace` | `secant.wsp.verify-subspace.v1` |
+| `sanitize` | `secant.wsp.sanitize.v1` |
+| `probe` | `secant.wsp.probe.v1` |
+| `scan-sinks` | `secant.wsp-sink-scan.v1` |
+| `quant witness` (`verify`) | `secant.quant.witness.v1` |
+| `quant patch` | `secant.quant.patch.v1` |
+| `quant roundtrip` | no `schema` field |
+
+`quant roundtrip` currently emits `format`, `rows`, `cols`, `bytes`, `max_abs_error`, `rmse` and `sha256` without a `schema` field. Retain the producer identity on all archived receipts.
+
+What the key fields mean:
 
 - `read`: `pre_sha256`, `post_sha256` and `input_unchanged` bracket the model read; a successful command can still contain `status: "nonfinite"` tensors.
 - `verify-patch`: `header_bytes_identical`, `other_tensors_byte_identical` and `ok` test byte invariants. The allowlist permits changes; it does not establish that the intended numerical edit occurred.
@@ -201,7 +454,7 @@ Rust emits `secant.wsp.profiles.v1`, `secant.wsp.inspect.v1`, `secant.wsp.read.v
 
 Use the trainable layer to enforce the constraint during fine-tuning. Use the bridge functions to call the CLI from Python and inspect both its exit code and structured output.
 
-### `secant.nn.ProjectThenHealLinear`
+### Train a locked adapter: `secant.nn.ProjectThenHealLinear`
 
 This wraps a linear layer with a trainable LoRA adapter. The base weight and bias are copied and frozen. The protected directions are rows of `D`, with one column per output feature. “Leakage” below means a remaining component along those directions.
 
@@ -289,9 +542,12 @@ Notes that follow from the source:
 - `export_lora()` writes one `.safetensors` file holding `<module>.lora_A.weight` $[r, d_{\text{in}}]$ and `<module>.lora_B.weight` $[d_{\text{out}}, r]$ as `F32` (`F64` for `float64` modules). `alpha` is not stored in the tensor file; pass the returned `scale` to `secant heal --scale`.
 - `directions` with dependent, zero, NaN/Inf rows, or $k > d_{\text{out}}$ raises `DirectionError` (fail closed). `lora_bias=True` raises `ValueError`.
 
-### `secant` CLI Bridge Functions (`python/secant/_bridge.py`)
+### Call the CLI from Python: bridge functions (`python/secant/_bridge.py`)
 
-Named wrappers exist for `profiles`, `inspect`, `read`, `analyze`, `compose`, `patch`, `verify_patch`, `heal`, `verify_subspace`, `rotation_test` and `fetch_tensor`. Each returns a `CliResult` with `exit_code`, `stdout`, `stderr`, `json` (the parsed `--json` output, or `None`) and `json_error` (why parsing failed, or `None`). For commands or flags without a named wrapper, such as `sanitize` or `audit-trojan`, call `secant.run([...])` with the argument list; it parses stdout as JSON when `--json` is among the arguments:
+Named wrappers exist for `profiles`, `inspect`, `read`, `analyze`, `compose`, `patch`, `verify_patch`, `heal`, `verify_subspace`, `rotation_test` and `fetch_tensor`.
+
+- Each returns a `CliResult` with `exit_code`, `stdout`, `stderr`, `json` (the parsed `--json` output, or `None`) and `json_error` (why parsing failed, or `None`).
+- For commands or flags without a named wrapper, such as `sanitize` or `audit-trojan`, call `secant.run([...])` with the argument list; it parses stdout as JSON when `--json` is among the arguments.
 
 ```python
 import secant

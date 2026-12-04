@@ -1,6 +1,10 @@
 # Secant 60-Second Hands-On Test Drive
 
-This directory contains a self-contained test drive that builds and runs `secant` through 9 checks on synthetic checkpoints in a temporary directory, prints a human-readable summary table of what passed vs. what tripped (and why), and removes all temporary files automatically.
+This directory contains a self-contained test drive that:
+
+- builds and runs `secant` through 9 checks on synthetic checkpoints in a temporary directory;
+- prints a human-readable summary table of what passed vs. what tripped (and why);
+- removes all temporary files automatically.
 
 ## Requirements
 
@@ -21,21 +25,55 @@ To retain the generated files and native JSON receipts for review, choose a new 
 python3 examples/test-drive/test_drive.py --work-dir /tmp/secant-test-drive-evidence
 ```
 
-An existing directory is refused. Without `--work-dir`, temporary files are removed automatically. Set `SECANT_BIN` to select a specific executable; otherwise the script prefers the repository's release binary, then debug, then the binary on `PATH`.
+Options and defaults:
 
-## What It Tests
+- An existing `--work-dir` directory is refused.
+- Without `--work-dir`, temporary files are removed automatically.
+- Set `SECANT_BIN` to select a specific executable. Otherwise the script prefers the repository's release binary, then debug, then the binary on `PATH`.
 
-| # | Test Case | Format | Rule / Command | Expected Result |
-| :--- | :--- | :--- | :--- | :--- |
-| **1** | Clean 4-layer `F32` model + valid `config.json` | `.safetensors` | `secant sanitize` | **PASS** (`exit 0`, 0 findings) |
-| **2** | Clean `Q4_K` model with benign FP16 subnormal scales (`d=0x0001`, `dmin=0x03FF`) | `.gguf` | `secant sanitize` (`Rule B3-2A`) | **PASS** (`exit 0`, 0 false positives on subnormal multiplier scales) |
-| **3** | MoE router `NaN` / `-Inf` sentinel exhaustion probe (`class1`) | `.safetensors` | `secant sanitize` (`Rule B3-1`) | **CAUGHT** (`exit 1`, `nan=51`, `inf=51`) |
-| **4** | Out-of-bounds MoE routing IDs + all-zero RMSNorm (`class4`) | `.safetensors` | `secant sanitize --num-experts 8` (`Rule B3-3` & `B3-1`) | **CAUGHT** (`exit 1`, `routing_negative`, `routing_oob`, `routing_duplicate`, `norm_all_zero`, `norm_below_min`) |
-| **5** | Corrupted `Q4_K` superblock header (`d=0x7E00` FP16 `NaN`) | `.gguf` | `secant sanitize` (`Rule B3-2A`) | **CAUGHT** (`exit 1`, `quant_scale_nan=1`) |
-| **6** | Remediated `Q4_K` checkpoint (`--clamp-nonfinite`) rescan | `.gguf` | `secant sanitize --clamp-nonfinite --out ...` | **PASS** (`exit 0`, poisoned block zeroed and verified clean on rescan) |
-| **7** | Subnormal FP32 divisor scale (`k_scale = 1.4e-45 < 1e-12`) | `.safetensors` | `secant sanitize` (`Rule B3-2B`) | **CAUGHT** (`exit 1`, `divisor_scale_below_floor=1`) |
-| **8** | Companion `config.json` with `eos_token_id == vocab_size` | `.safetensors` + `config.json` | `secant sanitize` (`Rule S-0`) | **CAUGHT** (`exit 1`, `s0_companion_token_id_oob=1`) |
-| **9** | Synthetic rank-one matrix change in layer 1 MLP | `.safetensors` | `secant patch` + `secant audit-trojan` | **FLAGGED** (`exit 0`, `model.layers.1.mlp.down_proj.weight` ranked `#1` with `sibling_z > 150` and reference `E_1 = 1.0000`) |
+## What the Nine Checks Cover
+
+| # | Case | Expected |
+| :--- | :--- | :--- |
+| **1** | Clean `F32` model + `config.json` | **PASS** |
+| **2** | Clean `Q4_K` with subnormal scales | **PASS** |
+| **3** | MoE router `NaN` / `-Inf` (`class1`) | **CAUGHT** |
+| **4** | MoE routing IDs + zero norm (`class4`) | **CAUGHT** |
+| **5** | `Q4_K` header with `NaN` scale | **CAUGHT** |
+| **6** | Repaired `Q4_K` rescan | **PASS** |
+| **7** | Subnormal FP32 divisor scale | **CAUGHT** |
+| **8** | Companion `eos_token_id` out of range | **CAUGHT** |
+| **9** | Rank-one matrix change | **FLAGGED** |
+
+Details for each case (format, rule or command, expected exit and findings):
+
+1. **Clean 4-layer `F32` model + valid `config.json`**
+   - `.safetensors`; `secant sanitize`.
+   - **PASS** (`exit 0`, 0 findings).
+2. **Clean `Q4_K` model with benign FP16 subnormal scales (`d=0x0001`, `dmin=0x03FF`)**
+   - `.gguf`; `secant sanitize` (`Rule B3-2A`).
+   - **PASS** (`exit 0`, 0 false positives on subnormal multiplier scales).
+3. **MoE router `NaN` / `-Inf` sentinel exhaustion probe (`class1`)**
+   - `.safetensors`; `secant sanitize` (`Rule B3-1`).
+   - **CAUGHT** (`exit 1`, `nan=51`, `inf=51`).
+4. **Out-of-bounds MoE routing IDs + all-zero RMSNorm (`class4`)**
+   - `.safetensors`; `secant sanitize --num-experts 8` (`Rule B3-3` & `B3-1`).
+   - **CAUGHT** (`exit 1`, `routing_negative`, `routing_oob`, `routing_duplicate`, `norm_all_zero`, `norm_below_min`).
+5. **Corrupted `Q4_K` superblock header (`d=0x7E00` FP16 `NaN`)**
+   - `.gguf`; `secant sanitize` (`Rule B3-2A`).
+   - **CAUGHT** (`exit 1`, `quant_scale_nan=1`).
+6. **Remediated `Q4_K` checkpoint (`--clamp-nonfinite`) rescan**
+   - `.gguf`; `secant sanitize --clamp-nonfinite --out ...`.
+   - **PASS** (`exit 0`, poisoned block zeroed and verified clean on rescan).
+7. **Subnormal FP32 divisor scale (`k_scale = 1.4e-45 < 1e-12`)**
+   - `.safetensors`; `secant sanitize` (`Rule B3-2B`).
+   - **CAUGHT** (`exit 1`, `divisor_scale_below_floor=1`).
+8. **Companion `config.json` with `eos_token_id == vocab_size`**
+   - `.safetensors` + `config.json`; `secant sanitize` (`Rule S-0`).
+   - **CAUGHT** (`exit 1`, `s0_companion_token_id_oob=1`).
+9. **Synthetic rank-one matrix change in layer 1 MLP**
+   - `.safetensors`; `secant patch` + `secant audit-trojan`.
+   - **FLAGGED** (`exit 0`, `model.layers.1.mlp.down_proj.weight` ranked `#1` with `sibling_z > 150` and reference `E_1 = 1.0000`).
 
 ## Sample Output
 
@@ -58,11 +96,17 @@ TEST CASE                          | CATEGORY                  | EXP | ACT | VER
 RESULT: 9/9 test cases matched expected policy. Temporary directory cleaned up.
 ```
 
-The spectral check is a numerical demonstration, not a behavioral backdoor test. A completed audit exits `0` even when its report contains outliers. First-time compilation is outside the short test-drive runtime.
+Reading the output:
 
-## Go Further: All 24 GGUF Formats (`class5` Probe + `llama.cpp` Differential Benchmark)
+- The spectral check (case 9) is a numerical demonstration. It does not test for a behavioral backdoor.
+- A completed audit exits `0` even when its report contains outliers.
+- First-time compilation is outside the short test-drive runtime.
 
-The 9-case test drive above covers `Q4_K` as its representative GGUF block format. To exercise all **24 reviewed GGUF formats** (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`), run the opt-in `class5` probe or the 83-case differential benchmark from the repository root:
+## Test All 24 GGUF Formats
+
+The 9-case test drive above covers `Q4_K` as its representative GGUF block format. To exercise all **24 reviewed GGUF formats** (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`), run the opt-in `class5` probe or the 83-case `llama.cpp` differential benchmark from the repository root.
+
+### Generate, scan, and repair the `class5` fixture
 
 ```sh
 # 1. Generate one deterministic 8,128-byte GGUF fixture spanning all 24 formats
@@ -81,7 +125,9 @@ c5_dir=$(mktemp -d)
 # -> output_sha256 = 9712c61401dd60afa3ea2dc52c9d7d89d55bac249200f73e082d86aa8f4bb8ed
 ```
 
-To benchmark all 24 formats individually (24 clean controls, 30 planted NaN scale headers, and 29 planted Inf scale headers = 83 loadable 1-layer GGUF v3 checkpoints) and optionally compare side by side against `llama.cpp --check-tensors`:
+### Benchmark each format against `llama.cpp --check-tensors`
+
+The benchmark builds 83 loadable 1-layer GGUF v3 checkpoints: 24 clean controls, 30 planted NaN scale headers, and 29 planted Inf scale headers. It can optionally compare side by side against `llama.cpp --check-tensors`:
 
 ```sh
 python3 scripts/bench_gguf_quant_coverage.py \
@@ -94,7 +140,6 @@ The script emits `summary.md`, `summary.json`, per-case receipts and SARIF 2.1.0
 
 ## Next Steps
 
-- [Practical recipes](https://professor-moody.github.io/secant/recipes) cover scanning, repair, fine-tuning, and quantized-export verification.
-
+- **[Practical Recipes](https://professor-moody.github.io/secant/recipes)**: Scanning, repair, fine-tuning, and quantized-export verification.
 - **[Offensive Researcher's Guide](https://professor-moody.github.io/secant/offensive-researchers-guide)**: Step-by-step CLI recipes for crafting synthetic weight-space and quantization-skew test cases.
 - **[PyTorch 10-Line Healing Guide](https://professor-moody.github.io/secant/pytorch-10-line-healing-guide)**: Constrain supplied output directions during PyTorch LoRA fine-tuning with `ProjectThenHealLinear`.

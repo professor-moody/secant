@@ -6,7 +6,19 @@ Quantization stores approximate weights in compact groups called blocks. Values 
 
 This page separates two operations: **reordering** whole groups of columns and **editing** their values. “Commutation” means two operations give the same result in either order. Reordering complete `Q8_0` blocks can preserve bytes exactly; changing weights introduces quantization error. Neither property guarantees model behavior.
 
-**Relation to prior work.** In October 2026, a community Hugging Face release, `DeepSeek-V4.1-Flash-1017-Maya-S-abliterated-GGUF` (`apply_abliteration.py` / `apply_abliteration_v2.py`), demonstrated in-place `r+` `np.memmap` GGUF `Q8_0` editing with SHA-256 verification of untouched byte ranges (while empirically skipping `Q4_K` and dequantizing/re-quantizing full 2-D `Q8_0` matrices in `float64` via `gguf-py`), and another community release, `Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF` (October 2026), demonstrated byte-level in-place GGUF tensor transplantation and scale-preserving `Q2_0` re-encoding. Existing `.safetensors` abliteration tools ([jim-plus/llm-abliteration](https://github.com/jim-plus/llm-abliteration), [NousResearch `sharded_ablate.py`](https://huggingface.co/NousResearch), and [abliterix](https://github.com/wuwangzhang1216/abliterix)) re-serialize modified shards from scratch via `save_file()`. [OPLoRA](https://arxiv.org/abs/2510.13003), [Safe LoRA](https://arxiv.org/abs/2405.16833), and [OGPSA](https://arxiv.org/abs/2602.07892) concern constrained adaptation or alignment; their guarantees do not automatically extend through lossy storage. Secant's specific contributions here are in-place zero-copy `mmap` byte-slice surgery inside `.safetensors` files, sub-tensor compressed-domain surgery directly on touched 34-byte `block_q8_0` structs (`crates/secant-core/src/quant.rs`) without full-tensor `float64` materialization, and the formal block-head alignment proof between 32-weight `Q8_0` blocks ($128 = 4 \times 32$) and 256-weight `Q4_K` superblocks under $\Pi_{128}$. See [the paper](PAPER.md) for bibliographic details and limits.
+**Relation to prior work.**
+
+- **Community GGUF editing.**
+  - In October 2026, a community Hugging Face release, `DeepSeek-V4.1-Flash-1017-Maya-S-abliterated-GGUF` (`apply_abliteration.py` / `apply_abliteration_v2.py`), demonstrated in-place `r+` `np.memmap` GGUF `Q8_0` editing with SHA-256 verification of untouched byte ranges. It empirically skipped `Q4_K` and dequantized/re-quantized full 2-D `Q8_0` matrices in `float64` via `gguf-py`.
+  - Another community release, `Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF` (October 2026), demonstrated byte-level in-place GGUF tensor transplantation and scale-preserving `Q2_0` re-encoding.
+- **`.safetensors` abliteration tools.** Existing tools ([jim-plus/llm-abliteration](https://github.com/jim-plus/llm-abliteration), [NousResearch `sharded_ablate.py`](https://huggingface.co/NousResearch), and [abliterix](https://github.com/wuwangzhang1216/abliterix)) re-serialize modified shards from scratch via `save_file()`.
+- **Constrained adaptation.** [OPLoRA](https://arxiv.org/abs/2510.13003), [Safe LoRA](https://arxiv.org/abs/2405.16833), and [OGPSA](https://arxiv.org/abs/2602.07892) concern constrained adaptation or alignment; their guarantees do not automatically extend through lossy storage.
+- **Secant's specific contributions here:**
+  - in-place zero-copy `mmap` byte-slice surgery inside `.safetensors` files;
+  - sub-tensor compressed-domain surgery directly on touched 34-byte `block_q8_0` structs (`crates/secant-core/src/quant.rs`) without full-tensor `float64` materialization;
+  - the formal block-head alignment proof between 32-weight `Q8_0` blocks ($128 = 4 \times 32$) and 256-weight `Q4_K` superblocks under $\Pi_{128}$.
+
+See [the paper](PAPER.md) for bibliographic details and limits.
 
 ```{figure} assets/q8-vs-q4k-blocks.svg
 :name: fig-q8-vs-q4k-blocks
@@ -42,10 +54,19 @@ Whether a quantized format commutes with $\Pi_{128}$ depends on how its block si
 
 | Property | Q8\_0 (GGML Type 8) | Q4\_K (GGML Type 12) |
 |---|---|---|
-| **Block size & byte footprint** | **32 weights** (34 bytes: 2B f16 scale + 32B int8 codes) | **256 weights** (144 bytes: shared f16 d, dmin + 8 sub-blocks) |
-| **Alignment with 128-col ssm\_out panels** | **Exact (128 = 4 × 32)**: 0 straddling blocks | **Fails (256 = 2 × 128)**: straddles 2 value heads (8 per 2048-col row, 16 per 4096-col row) |
-| **Reported weight-component change (B2)** | **98.5% removed** (0.5172 → 0.0079) | **67% of the component retained** (0.5172 → 0.346) |
-| **Secant default behavior** | Supported in-place (secant quant patch) | Refused (block-aligned surgery needs Q8\_0) |
+| **Block size** | **32 weights** in 34 bytes | **256 weights** in 144 bytes |
+| **Fit to 128-col ssm\_out panels** | **Exact (128 = 4 × 32)** | **Fails (256 = 2 × 128)** |
+| **Reported weight-component change (B2)** | **98.5% removed** | **67% of the component retained** |
+| **Secant default behavior** | Supported in-place | Refused |
+
+Details for each row:
+
+- **Byte footprint.** `Q8_0`: 2B f16 scale + 32B int8 codes. `Q4_K`: shared f16 d, dmin + 8 sub-blocks.
+- **Panel alignment.** `Q8_0` has 0 straddling blocks. Each `Q4_K` superblock straddles 2 value heads (8 per 2048-col row, 16 per 4096-col row).
+- **B2 component.** `Q8_0`: 0.5172 → 0.0079. `Q4_K`: 0.5172 → 0.346.
+- **Behavior.** `Q8_0` is supported in-place by `secant quant patch`; `Q4_K` is refused (block-aligned surgery needs Q8\_0).
+
+What the block sizes mean for panel edits:
 
 - **In `Q8_0` (`32` elements per block):** Every 128-column value-head panel is an exact union of 4 complete `Q8_0` blocks. Editing or permuting a panel never touches a neighboring panel's scale factor.
 - **In `Q4_K` (`256` elements per superblock):** Every aligned superblock spans two adjacent 128-column panels and shares top-level `FP16` scale `d` and minimum `dmin`. Editing one panel can alter the reconstructed neighbor. A panel permutation that moves whole superblocks without changing their internal layout, including the identity, can still commute. The reported `67%` retained component is a particular weight-space measurement, not a guaranteed consequence of straddling.
@@ -123,7 +144,15 @@ This is an ideal-arithmetic bound with FP16 scale rounding included. It requires
 
 Sharing scale parameters across panels can make an edit affect more weights than intended. The measurements below describe one experiment; they are not a general error bound or a supported `Q4_K` patch workflow.
 
-`Q4_K` is not a single uniform scalar quantizer: each 256-element superblock has an `FP16` super-scale `d` and super-minimum `dmin`, plus eight 6-bit sub-block scales and minimums. On `Qwen3.5` `ssm_out`, each superblock straddles two 128-column value heads, so an edit to one head can change the shared fit of the neighboring head. We do **not** claim a proved per-element bound for `Q4_K`. Its behavior is characterized empirically: observed Path 1 vs. Path 2 `max_abs_diff` $= 2.38 \times 10^{-2}$ (about $11\times$ the `Q8_0` value), `8` straddling superblocks per 2048-column row (`16` per 4096-column row), and about `67%` of the original weight-direction component retained in experimental `Q4_K` re-encoding (`0.5172` $\to$ `0.346`, Section 1). The implemented policy is that `secant quant patch` accepts only `Q8_0` tensors and refuses `Q4_K` (and every other dtype) with `tensor <name> is <dtype>, block-aligned surgery needs Q8_0`.
+`Q4_K` is not a single uniform scalar quantizer: each 256-element superblock has an `FP16` super-scale `d` and super-minimum `dmin`, plus eight 6-bit sub-block scales and minimums. On `Qwen3.5` `ssm_out`, each superblock straddles two 128-column value heads, so an edit to one head can change the shared fit of the neighboring head.
+
+We do **not** claim a proved per-element bound for `Q4_K`. Its behavior is characterized empirically:
+
+- observed Path 1 vs. Path 2 `max_abs_diff` $= 2.38 \times 10^{-2}$ (about $11\times$ the `Q8_0` value);
+- `8` straddling superblocks per 2048-column row (`16` per 4096-column row);
+- about `67%` of the original weight-direction component retained in experimental `Q4_K` re-encoding (`0.5172` $\to$ `0.346`, Section 1).
+
+The implemented policy is that `secant quant patch` accepts only `Q8_0` tensors and refuses `Q4_K` (and every other dtype) with `tensor <name> is <dtype>, block-aligned surgery needs Q8_0`.
 
 ---
 
@@ -148,7 +177,13 @@ These are retained experimental measurements, not fresh model runs or outputs of
 
 A block can be touched by the logical edit yet keep the same encoded bytes after rounding. The table distinguishes touched blocks, rewritten blocks, and blocks outside the edit. Whole-file verification separately checks the tensors that were not selected.
 
-Comparing **Path 1** (schematically, `secant patch` on `BF16` followed by external Q8_0 quantization) against **Path 2** (`secant quant patch` directly on `Qwen3.5-0.8B.Q8_0.gguf`) shows that direct 34-byte block surgery leaves all untouched blocks 100% bit-identical and matches Path 1 within **`0.179%` to `0.923%` per-tensor relative Frobenius error** (note that blocks where the float delta rounds to the same `int8` code remain byte-identical even when inside the touched column support):
+Compare **Path 1** (schematically, `secant patch` on `BF16` followed by external Q8_0 quantization) against **Path 2** (`secant quant patch` directly on `Qwen3.5-0.8B.Q8_0.gguf`):
+
+- Direct 34-byte block surgery leaves all untouched blocks 100% bit-identical.
+- It matches Path 1 within **`0.179%` to `0.923%` per-tensor relative Frobenius error**.
+- Blocks where the float delta rounds to the same `int8` code remain byte-identical even when inside the touched column support.
+
+Terms used in the tables:
 
 - Path 1: edit, then quantize; Path 2: quantize, then edit affected blocks.
 - Unchanged touched blocks were processed but kept identical bytes. Untouched blocks lie outside the edit support.

@@ -23,36 +23,46 @@ project:
   toc:
     - file: docs/index.md
       title: Start Here
-    - file: docs/RECIPES.md
-      title: Practical Recipes
-    - file: docs/OFFENSIVE-RESEARCHERS-GUIDE.md
-      title: "Offensive Researcher's Guide"
-    - file: docs/PYTORCH-10-LINE-HEALING-GUIDE.md
-      title: PyTorch 10-Line Healing Guide
-    - file: docs/quickstart.md
-      title: Quickstart & Live CLI Receipts
-    - file: docs/theory-and-calibration.md
-      title: Mathematical Theory & Calibration
-    - file: docs/quantized-surgery.md
-      title: Quantized Block Surgery (Q8_0 & Q4_K)
-    - file: docs/project-then-heal.md
-      title: Project-Then-Heal LoRA Lock
-    - file: docs/cli-and-python-reference.md
-      title: CLI, Python & C-ABI Reference
-    - file: docs/native-wsp-extensions.md
-      title: Native WSP Extensions
-    - file: docs/payload-security.md
-      title: Container Geometry & Payload Security
-    - file: docs/PAPER.md
-      title: Full Scientific Paper
-    - file: docs/ROADMAP.md
-      title: Research & Engineering Roadmap
-    - file: examples/test-drive/README.md
-      title: 60-Second Test Drive
-    - file: docs/benchmarks/benign-fpr-v0.3.0.md
-      title: Benign FPR Benchmark (v0.3.0)
-    - file: docs/benchmarks/heldout-4arch-v0.3.md
-      title: Held-Out Detection Benchmark (968 Variants)
+    - title: Get Started
+      children:
+        - file: examples/test-drive/README.md
+          title: 60-Second Test Drive
+        - file: docs/quickstart.md
+          title: Quickstart & Walkthrough
+    - title: Guides & Workflows
+      children:
+        - file: docs/RECIPES.md
+          title: Practical Recipes
+        - file: docs/OFFENSIVE-RESEARCHERS-GUIDE.md
+          title: "Offensive Researcher's Guide"
+        - file: docs/PYTORCH-10-LINE-HEALING-GUIDE.md
+          title: PyTorch 10-Line Healing Guide
+        - file: docs/quantized-surgery.md
+          title: Quantized Block Surgery (Q8_0 & Q4_K)
+        - file: docs/project-then-heal.md
+          title: Project-Then-Heal LoRA Lock
+    - title: Security & Auditing
+      children:
+        - file: docs/payload-security.md
+          title: Container Geometry & Payload Security
+        - file: docs/benchmarks/heldout-4arch-v0.3.md
+          title: Held-Out Detection Benchmark (968 Variants)
+        - file: docs/benchmarks/benign-fpr-v0.3.0.md
+          title: Benign FPR Benchmark (v0.3.0)
+    - title: Reference & Internals
+      children:
+        - file: docs/cli-and-python-reference.md
+          title: CLI, Python & C-ABI Reference
+        - file: docs/native-wsp-extensions.md
+          title: Native WSP Extensions
+        - file: docs/theory-and-calibration.md
+          title: Mathematical Theory & Calibration
+    - title: Research
+      children:
+        - file: docs/PAPER.md
+          title: Full Scientific Paper
+        - file: docs/ROADMAP.md
+          title: Research & Engineering Roadmap
 site:
   template: book-theme
   title: "Secant · Weight-Space Programming"

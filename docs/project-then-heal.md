@@ -1,4 +1,4 @@
-# Project-Then-Heal Subspace-Locked LoRA
+# Project-Then-Heal: Subspace-Locked LoRA
 
 After editing a model, you may want to fine-tune it for fluency or a new task. **LoRA** does this by learning a small adapter while keeping the original weight matrix fixed. An ordinary adapter can add back a component along a direction that the edit removed.
 
@@ -6,7 +6,21 @@ After editing a model, you may want to fine-tune it for fluency or a new task. *
 
 `secant.nn.ProjectThenHealLinear` applies this constraint on every forward pass. `secant heal` applies it once to an existing adapter; further unconstrained training does not retain the lock. The guarantee is exact in real arithmetic at the selected writer, a matrix that contributes to a layer's output. Rounding and later model layers can change the result.
 
-**Prior art.** [OPLoRA](https://arxiv.org/abs/2510.13003) (Xiong & Xie, AAAI 2026) constrains LoRA updates in the forward pass against weight-SVD subspaces on both sides ($\Delta W = P_L B A P_R$) for continual learning; [SaLoRA](https://arxiv.org/abs/2501.01765) (Li et al., ICLR 2025) and [Safe LoRA](https://arxiv.org/abs/2405.16833) (Hsu et al., NeurIPS 2024) project LoRA updates onto safety-aligned subspaces; [PoLoRA](https://arxiv.org/abs/2607.17620) (Ghosh et al., July 2026) formulates a preconditioned orthogonalized LoRA optimizer; and [OGPSA](https://arxiv.org/abs/2602.07892) (Sun et al., 2026) operates on capability and safety gradients. Crucially, the mathematical observation that AdamW's diagonal second-moment preconditioner fails to commute with Euclidean orthogonal gradient projection (rotating orthogonalized gradients back into a forbidden subspace) was independently formalized in October 2026 by Chen et al. ([GOAL](https://arxiv.org/abs/2610.39802), Appendix M & Table 7, who defined the gradient-step quantity *"residual refusal-subspace leakage after AdamW preconditioning"*, $\mathcal{L}_{i,t}^{\text{Adam}} = 3.6\%\text{--}4.7\%$ across three backbone models at the end of training with zero weight decay), while Yu et al. ([CORD](https://arxiv.org/abs/2610.29965), Oct 2026) noted that subsequent optimizer transformations can disturb gradient-space orthogonalization. Existing post-abliteration LoRA capability-healing workflows ([Labonne, June 2024](https://huggingface.co/blog/mlabonne/abliteration); [Obliteratus `--auto-finetune`](https://github.com/elder-plinius/OBLITERATUS); [model-unfetter `recovery.py`](https://github.com/josepha-mayo/model-unfetter)) use unconstrained LoRA. Secant's specific contributions are bypassing AdamW preconditioner leakage on the effective adapter weight update ($\lVert D \Delta W\rVert_{\mathrm{F}}/\lVert\Delta W\rVert_{\mathrm{F}}$) via forward-pass subspace-locked parameterization, inverting safety-projected LoRA into the coupled two-stage **Project-Then-Heal** post-surgery workflow (locking LoRA out of an excised behavioral subspace $\mathrm{span}(D^\top)$), and enforcing twice-iterated `float64` idempotent projection $P_\perp(P_\perp(\tilde{B}))$ inside the autograd forward pass. See [the paper's related-work discussion](PAPER.md) for bibliographic details and limits.
+**Prior art.**
+
+- **Constrained and safety-projected LoRA.**
+  - [OPLoRA](https://arxiv.org/abs/2510.13003) (Xiong & Xie, AAAI 2026) constrains LoRA updates in the forward pass against weight-SVD subspaces on both sides ($\Delta W = P_L B A P_R$) for continual learning.
+  - [SaLoRA](https://arxiv.org/abs/2501.01765) (Li et al., ICLR 2025) and [Safe LoRA](https://arxiv.org/abs/2405.16833) (Hsu et al., NeurIPS 2024) project LoRA updates onto safety-aligned subspaces.
+  - [PoLoRA](https://arxiv.org/abs/2607.17620) (Ghosh et al., July 2026) formulates a preconditioned orthogonalized LoRA optimizer.
+  - [OGPSA](https://arxiv.org/abs/2602.07892) (Sun et al., 2026) operates on capability and safety gradients.
+- **AdamW and gradient projection.** The mathematical observation that AdamW's diagonal second-moment preconditioner fails to commute with Euclidean orthogonal gradient projection (rotating orthogonalized gradients back into a forbidden subspace) was independently formalized in October 2026 by Chen et al. ([GOAL](https://arxiv.org/abs/2610.39802), Appendix M & Table 7, who defined the gradient-step quantity *"residual refusal-subspace leakage after AdamW preconditioning"*, $\mathcal{L}_{i,t}^{\text{Adam}} = 3.6\%\text{ to }4.7\%$ across three backbone models at the end of training with zero weight decay). Yu et al. ([CORD](https://arxiv.org/abs/2610.29965), Oct 2026) noted that subsequent optimizer transformations can disturb gradient-space orthogonalization.
+- **Post-abliteration healing.** Existing post-abliteration LoRA capability-healing workflows ([Labonne, June 2024](https://huggingface.co/blog/mlabonne/abliteration); [Obliteratus `--auto-finetune`](https://github.com/elder-plinius/OBLITERATUS); [model-unfetter `recovery.py`](https://github.com/josepha-mayo/model-unfetter)) use unconstrained LoRA.
+- **Secant's specific contributions:**
+  - bypassing AdamW preconditioner leakage on the effective adapter weight update ($\lVert D \Delta W\rVert_{\mathrm{F}}/\lVert\Delta W\rVert_{\mathrm{F}}$) via forward-pass subspace-locked parameterization;
+  - inverting safety-projected LoRA into the coupled two-stage **Project-Then-Heal** post-surgery workflow (locking LoRA out of an excised behavioral subspace $\mathrm{span}(D^\top)$);
+  - enforcing twice-iterated `float64` idempotent projection $P_\perp(P_\perp(\tilde{B}))$ inside the autograd forward pass.
+
+See [the paper's related-work discussion](PAPER.md) for bibliographic details and limits.
 
 ```{figure} assets/project-then-heal-chart.svg
 :name: fig-pth-leakage-comparison
@@ -49,7 +63,9 @@ $$
 The implementation avoids allocating a full square projector. The remaining limits come from floating-point arithmetic and the precision used to store or merge the adapter.
 
 1. **Zero $O(d_{\text{out}}^2)$ Matrix Allocation:** `ProjectThenHealLinear` never materializes the dense $d_{\text{out}} \times d_{\text{out}}$ matrix $I - D^\top D$. Each projection executes two skinny matrix multiplications $D \tilde{B} \in \mathbb{R}^{k \times r}$ and $D^\top (D \tilde{B}) \in \mathbb{R}^{d_{\text{out}} \times r}$ in $O(k \cdot d_{\text{out}} \cdot r)$ time. Device timing is workload-dependent; no general CPU/GPU speedup follows from this complexity bound.
-2. **Why Double Projection ("Twice Is Enough"):** In exact arithmetic $P_\perp^2 = P_\perp$, so a second projection changes nothing. In `float64` the second pass is an **observed numerical refinement**, not a proved error bound: we do not claim a $\kappa(\tilde{B}) \cdot \varepsilon_{\text{mach}}$ theorem. Measured with the shipped `secant._linalg.project_out` on 120 seeded Gaussian cases ($d_{\text{out}} \in \{1024, 2560, 3584, 4096, 5120, 8192\}$, $k \in \{3, 4\}$, $r \in \{8, 16\}$, 5 seeds), the second pass lowered $\max_{i,j} |(D B_{\text{locked}})_{i,j}|$ by $1.8\times$ to $17.7\times$ (median $5.6\times$), from at most $2.25 \times 10^{-14}$ to at most $2.24 \times 10^{-15}$. After 60 steps of live training on `Qwen3.5-0.8B` we measured $9.87 \times 10^{-18}$ in `float64` and $2.49 \times 10^{-10}$ in the merged `F32` delta (Section 2).
+2. **Why Double Projection ("Twice Is Enough"):** In exact arithmetic $P_\perp^2 = P_\perp$, so a second projection changes nothing. In `float64` the second pass is an **observed numerical refinement**, not a proved error bound: we do not claim a $\kappa(\tilde{B}) \cdot \varepsilon_{\text{mach}}$ theorem.
+   - Measured with the shipped `secant._linalg.project_out` on 120 seeded Gaussian cases ($d_{\text{out}} \in \{1024, 2560, 3584, 4096, 5120, 8192\}$, $k \in \{3, 4\}$, $r \in \{8, 16\}$, 5 seeds), the second pass lowered $\max_{i,j} |(D B_{\text{locked}})_{i,j}|$ by $1.8\times$ to $17.7\times$ (median $5.6\times$), from at most $2.25 \times 10^{-14}$ to at most $2.24 \times 10^{-15}$.
+   - After 60 steps of live training on `Qwen3.5-0.8B` we measured $9.87 \times 10^{-18}$ in `float64` and $2.49 \times 10^{-10}$ in the merged `F32` delta (Section 2).
 3. **Storage Precision Gate (`F32` vs. `BF16` Merge):** Because `BF16` has 7 explicit fraction bits (spacing at 1 is $2^{-7} \approx 7.8 \times 10^{-3}$; spacing scales with the exponent), rounding $\tilde{W} + \Delta W$ into `BF16` introduced leakage along $D$ of $5.98 \times 10^{-5}$ to $9.46 \times 10^{-4}$ at the final recorded steps for the locked arm in our live runs (`Qwen3.5-0.8B`, `SmolLM2-1.7B`), comparable to the unconstrained arm on one `SmolLM2` module. `secant heal` therefore stores $B_{\text{locked}}$ in `F32`/`F64`, and `secant verify-subspace` fails closed if a merged tensor exceeds `--tol 1e-5`.
 
 ---
@@ -59,6 +75,8 @@ The implementation avoids allocating a full square projector. The remaining limi
 The two early Regime A runs and six H100 RMS-relative runs all train ProjectThenHealLinear on real causal-LM text. They cover eight models from 0.8B to 14B by model-name size. The **24,000 benchmark rows belong to the six-model RMS-relative study**, across all of its evaluated arms; they are not 24,000 healed-arm rows or an eight-model common benchmark.
 
 Precision note: Regime C's `leakage_f64` evaluates the F32 working factor in float64; its merged metric measures $D\Delta W$. The live-run `leak_inf_float64_math` values below instead recompute an unrounded projected delta. These labels do not describe identical computations or an all-float64 LM forward pass.
+
+Table abbreviations:
 
 - PTH: ProjectThenHealLinear. Max abs: maximum absolute entry of D ΔW; relative: Frobenius norm ratio of D ΔW to ΔW. These are different metrics and cannot be compared as one leakage range.
 - The early runs recompute an unrounded float64 projected delta; the H100 runs use a float64 adapter. Neither label means that every operation in the language model uses float64.
@@ -77,9 +95,22 @@ Precision note: Regime C's `leakage_f64` evaluates the F32 working factor in flo
 
 ### 2.1 H100 RMS-Relative Healing on Six Models
 
-All six H100 runs train a rank-4 adapter for 60 steps on fixed neutral texts after composing four domain edits. The reported float64 relative leakage is 3.18e-17 to 5.07e-17. On Qwen2.5-Math-7B, GSM8K rises from 87/100 to 93/100; on Qwen2.5-Coder-7B, HumanEval rises from 36/100 to 42/100. Neither gain survives Holm correction across the full test family. Direct 60-step `heal-the-base` (`base_lora_1p0x`) and `healed-random` (`random_healed_rms_1p0x`) control arms show that on Qwen2.5-Math-7B both controls also reach 93/100 on GSM8K (`p = 1.000` vs. `composed_healed_rms_1p0x`) and 46/100 on MATH-500, consistent with the 87 to 93 GSM8K lift coming from the 60-step LoRA adaptation pass while `ProjectThenHealLinear` reduces domain-subspace leakage from 4.75% (`base_lora_1p0x`) to 5.07e-17 at zero accuracy cost; on Qwen2.5-Coder-7B HumanEval, `base_lora_1p0x` scores 37/100 (`p = 0.332` vs. 42/100) and `random_healed_rms_1p0x` scores 35/100 (`p = 0.189` vs. 42/100, within sample noise at `n = 100`) while `ProjectThenHealLinear` reduces domain-subspace leakage from 3.69% to 3.34e-17. Full doses, controls, manifest identifiers, and benchmark counts appear in the [paper's RMS-relative sweep](PAPER.md#442-six-model-h100-sweep-rms-relative-dosing-and-live-healing).
+All six H100 runs train a rank-4 adapter for 60 steps on fixed neutral texts after composing four domain edits. The reported float64 relative leakage is 3.18e-17 to 5.07e-17.
 
-### 2.2 Early Regime A Runs Perplexity and Leakage
+**Accuracy changes:**
+
+- On Qwen2.5-Math-7B, GSM8K rises from 87/100 to 93/100.
+- On Qwen2.5-Coder-7B, HumanEval rises from 36/100 to 42/100.
+- Neither gain survives Holm correction across the full test family.
+
+**Control arms.** Direct 60-step `heal-the-base` (`base_lora_1p0x`) and `healed-random` (`random_healed_rms_1p0x`) control arms show:
+
+- On Qwen2.5-Math-7B, both controls also reach 93/100 on GSM8K (`p = 1.000` vs. `composed_healed_rms_1p0x`) and 46/100 on MATH-500, consistent with the 87 to 93 GSM8K lift coming from the 60-step LoRA adaptation pass, while `ProjectThenHealLinear` reduces domain-subspace leakage from 4.75% (`base_lora_1p0x`) to 5.07e-17 at zero accuracy cost.
+- On Qwen2.5-Coder-7B HumanEval, `base_lora_1p0x` scores 37/100 (`p = 0.332` vs. 42/100) and `random_healed_rms_1p0x` scores 35/100 (`p = 0.189` vs. 42/100, within sample noise at `n = 100`), while `ProjectThenHealLinear` reduces domain-subspace leakage from 3.69% to 3.34e-17.
+
+Full doses, controls, manifest identifiers, and benchmark counts appear in the [paper's RMS-relative sweep](PAPER.md#442-six-model-h100-sweep-rms-relative-dosing-and-live-healing).
+
+### 2.2 Early Regime A Runs: Perplexity and Leakage
 
 The SmolLM2-1.7B-Instruct run trained for 20 steps on ROCm after a B2 projector edit at L14 and a B3 calibrated edit at L15. Its held-out perplexity was 21.260 with PTH versus 21.255 with unconstrained LoRA. Maximum absolute leakage was 5.21e-18 for the unrounded float64 PTH delta, 1.46e-10 after F32 merge, and 4.64e-03 for unconstrained LoRA. The [paper](PAPER.md#44-live-causal-lm-healing-across-eight-models-regime-a-and-rms-relative-dosing) records both early edits and their precision boundary.
 
@@ -87,7 +118,13 @@ The Qwen3.5-0.8B run below gives the step-by-step trajectory.
 
 Both adapters start from the same edited model and initial parameters. Training loss measures fit to the training batch; held-out perplexity measures prediction quality on other text, with lower values better. Watching both reveals when a model begins to overfit.
 
-Attaching `ProjectThenHealLinear` ($r=8, \alpha_{\text{lora}}=16, k=4$ protected directions, AdamW $\text{lr} = 5 \times 10^{-4}$) to layers `15, 16, 17` of surgically edited `Qwen3.5-0.8B` alongside a bit-identically initialized `unconstrained_lora` control over 60 steps of real causal LM fine-tuning gives near-identical training loss (`0.3120` vs. `0.3096` at step 60) and a factor of about $4.2 \times 10^{7}$ lower merged `F32` writer leakage ($2.49 \times 10^{-10}$ vs. $1.05 \times 10^{-2}$), measured with the same metric in both arms. Note that on this 24-example batch, held-out perplexity reaches its minimum at Step 20 (`5.435` vs. `5.423`) before both arms overfit the small training batch by Step 60 (`12.106` vs. `12.357`):
+The run attaches `ProjectThenHealLinear` ($r=8, \alpha_{\text{lora}}=16, k=4$ protected directions, AdamW $\text{lr} = 5 \times 10^{-4}$) to layers `15, 16, 17` of surgically edited `Qwen3.5-0.8B`, alongside a bit-identically initialized `unconstrained_lora` control, over 60 steps of real causal LM fine-tuning:
+
+- Training loss is near-identical (`0.3120` vs. `0.3096` at step 60).
+- Merged `F32` writer leakage is a factor of about $4.2 \times 10^{7}$ lower ($2.49 \times 10^{-10}$ vs. $1.05 \times 10^{-2}$), measured with the same metric in both arms.
+- On this 24-example batch, held-out perplexity reaches its minimum at Step 20 (`5.435` vs. `5.423`) before both arms overfit the small training batch by Step 60 (`12.106` vs. `12.357`).
+
+Table abbreviations:
 
 - PTH: ProjectThenHealLinear; UNC: unconstrained LoRA; PPL: held-out perplexity (lower is better).
 - Max leakage: maximum absolute entry of D ΔW. The float64 column recomputes the unrounded projected delta.
@@ -118,7 +155,12 @@ Attaching `ProjectThenHealLinear` ($r=8, \alpha_{\text{lora}}=16, k=4$ protected
 
 Section 1 argues that projecting only the gradient is not enough under AdamW. This section tests that argument with an arm that does exactly that.
 
-**Setup.** Writer: the real layer-16 `mlp.down_proj` weight of `Qwen3.5-0.8B` ($d_{\text{out}} = 1024$), `Qwen3.5-4B` ($2560$) and `Qwen2.5-7B` ($3584$), surgically edited as $W_e = P_\perp W_0$ so that $D W_e = 0$. $D$ has $k = 3$ seeded random orthonormal `float64` rows. The task fits numerical target outputs (**synthetic regression**) rather than fine-tuning on language: $T = 256$ Gaussian inputs, an *orthogonal* target $Y = W_e X + R_\perp$ with $D R_\perp = 0$, and a *mixed* target that adds $R_D \in \mathrm{span}(D)$ with energy `0.25` of $R_\perp$ (so `0.25` is the analytic loss floor of any arm that cannot write into $\mathrm{span}(D^\top)$). The settings are LoRA rank `16`, scale `1`, AdamW betas `(0.9, 0.999)`, eps `1e-8`, 60 full-batch steps, seeds `0, 1, 2`, identical $A_0$ and $B_0 = 0$ in every arm.
+**Setup.**
+
+- **Writer:** the real layer-16 `mlp.down_proj` weight of `Qwen3.5-0.8B` ($d_{\text{out}} = 1024$), `Qwen3.5-4B` ($2560$) and `Qwen2.5-7B` ($3584$), surgically edited as $W_e = P_\perp W_0$ so that $D W_e = 0$.
+- **Protected directions:** $D$ has $k = 3$ seeded random orthonormal `float64` rows.
+- **Task:** the arms fit numerical target outputs (**synthetic regression**) rather than fine-tuning on language. There are $T = 256$ Gaussian inputs, an *orthogonal* target $Y = W_e X + R_\perp$ with $D R_\perp = 0$, and a *mixed* target that adds $R_D \in \mathrm{span}(D)$ with energy `0.25` of $R_\perp$ (so `0.25` is the analytic loss floor of any arm that cannot write into $\mathrm{span}(D^\top)$).
+- **Settings:** LoRA rank `16`, scale `1`, AdamW betas `(0.9, 0.999)`, eps `1e-8`, 60 full-batch steps, seeds `0, 1, 2`, identical $A_0$ and $B_0 = 0$ in every arm.
 
 The Python projection accumulates in float64 and casts back to the working dtype before the forward pass (`python/secant/nn.py:205`). Numerical leakage is therefore a measured quantity, not a dtype-independent zero guarantee.
 
@@ -137,6 +179,8 @@ Every arm is scored with the **same** metric: $\mathrm{lk}_W = \|D\,\Delta W\|_{
 
 Top: $\mathrm{lk}_W$ per AdamW step on the orthogonal target at weight decay `0.0` (line = 3-seed mean, band = seed min to max). Arms A and B coincide at step 1 because the gradient already lies outside $\mathrm{span}(D^\top)$; Arm B then settles at `1.56%` to `2.98%` while Arm C stays at $6.05 \times 10^{-10}$ to $1.02 \times 10^{-9}$. Bottom left: step-60 means for both targets and both weight decays (filled = `0.0`, ring = `0.01`; the two coincide, so weight decay is not the source). Bottom right: all three arms at step 60 on the 15-model H100 Stage-1 run (one seed per model, one metric for every arm; see the subsection below). Generated from the banked receipts by `gen_secant_figures.py`, which checks every receipt's SHA-256 before drawing.
 ```
+
+Table abbreviations:
 
 - orth: orthogonal target; mixed: target with a protected-subspace component; wd: weight decay.
 - A: unconstrained; B: gradient-projected; C: ProjectThenHealLinear. Each configuration uses three seeds.
@@ -311,13 +355,24 @@ Top: $\mathrm{lk}_W$ per AdamW step on the orthogonal target at weight decay `0.
 
 **Limits.** This is a single-layer synthetic regression with random protected directions, not a measurement of language-model fine-tuning quality. Regime A (Section 2) tests live text training; Regime C in the [paper](PAPER.md) is a separate synthetic stress test. The learning rate in the table is post-hoc, as stated above. Raw per-seed trajectories, the runner (`adamw3arm.py`) and the mechanism check (`signcheck.py`) are retained with SHA-256 receipts in the lab evidence bank and are not yet published in this repository.
 
-### H100 Stage-1 Repeat the Comparison Across 15 Models
+### Repeat the Comparison Across 15 Models (H100 Stage-1)
 
 This sweep uses the same three methods on one writer per model, with one seed each. It tests whether the local constraint holds at different sizes. It does not measure public benchmark quality after healing.
 
-The same three arms were run on the H100 on 15 models (receipt `irrefutable-15models-stage1-receipt.json`, SHA-256 `00f4fe2afc4ff630c7c9ac55b5b2c0a85342477a5b32a0b0c455abd5b4c5056f`). Each starts from the **surgically edited** writer $W_{\text{surg}}$ at the layer below, from a common initialization (initial relative leakage below $10^{-16}$), and trains for 60 AdamW steps on a synthetic target $Y_{\text{target}}$ with $Y_{\text{target}} - W_{\text{surg}} X \in \mathrm{span}(D)^\perp$ plus a real-token cross-entropy term (weight `0.1`).
+The same three arms were run on the H100 on 15 models (receipt `irrefutable-15models-stage1-receipt.json`, SHA-256 `00f4fe2afc4ff630c7c9ac55b5b2c0a85342477a5b32a0b0c455abd5b4c5056f`):
 
-All three arms use one metric, $\lVert D\,\Delta W\rVert_{\mathrm{F}} / \lVert\Delta W\rVert_{\mathrm{F}}$, at step 60. Arm A (unconstrained) leaks `0.82% to 8.51%`; Arm B (gradient-projected, $P_\perp \nabla_B$ applied after backward and immediately before `AdamW.step`) leaks `0.33% to 1.67%`; Arm C (`ProjectThenHealLinear`) stays at `1.78e-10 to 8.67e-10`. Arm B is nonzero on all 15 models, as the AdamW argument in Section 1 and in the [paper, Section 3.1](PAPER.md) predicts for gradient projection, and stays `6.5e6` to `3.8e7` times above Arm C on the same model. Unlike the three-model synthetic rotation test, Arm B sits **below** Arm A here on 15 of 15 models; the task differs (orthogonal synthetic MSE plus real-token cross-entropy), so the A-versus-B ordering is task-dependent and only the B-versus-C gap is common to both runs.
+- Each arm starts from the **surgically edited** writer $W_{\text{surg}}$ at the layer below, from a common initialization (initial relative leakage below $10^{-16}$).
+- Each trains for 60 AdamW steps on a synthetic target $Y_{\text{target}}$ with $Y_{\text{target}} - W_{\text{surg}} X \in \mathrm{span}(D)^\perp$ plus a real-token cross-entropy term (weight `0.1`).
+
+All three arms use one metric, $\lVert D\,\Delta W\rVert_{\mathrm{F}} / \lVert\Delta W\rVert_{\mathrm{F}}$, at step 60:
+
+- Arm A (unconstrained) leaks `0.82% to 8.51%`.
+- Arm B (gradient-projected, $P_\perp \nabla_B$ applied after backward and immediately before `AdamW.step`) leaks `0.33% to 1.67%`.
+- Arm C (`ProjectThenHealLinear`) stays at `1.78e-10 to 8.67e-10`.
+
+Arm B is nonzero on all 15 models, as the AdamW argument in Section 1 and in the [paper, Section 3.1](PAPER.md) predicts for gradient projection, and stays `6.5e6` to `3.8e7` times above Arm C on the same model. Unlike the three-model synthetic rotation test, Arm B sits **below** Arm A here on 15 of 15 models; the task differs (orthogonal synthetic MSE plus real-token cross-entropy), so the A-versus-B ordering is task-dependent and only the B-versus-C gap is common to both runs.
+
+Table abbreviations:
 
 - A, B, and C are the three arms above; PTH is Arm C.
 - Relative leakage is the norm ratio at step 60; max abs is the maximum absolute entry of D ΔW.
@@ -370,4 +425,8 @@ All three arms use one metric, $\lVert D\,\Delta W\rVert_{\mathrm{F}} / \lVert\D
 The table above on a log scale. **Left:** step-60 relative leakage $\lVert D\,\Delta W\rVert_{\mathrm{F}} / \lVert\Delta W\rVert_{\mathrm{F}}$ for each model, ordered by size. Magenta is Arm A, yellow is Arm B, and green is Arm C, with the B-to-C ratio printed above each row. The B-to-C ratio spans `6.5e6` to `3.8e7` (`6.8` to `7.6` orders of magnitude) across the 15 models, from `0.8B` to `32.8B`. **Right:** all 15 trajectories per arm (thin) and their median (thick). Arms A and B leak within the first 10 AdamW steps and then plateau. That is the coordinatewise rescaling described in the step-1 mechanism check, repeating at scale. Arm C stays near `1e-10` throughout. Generated from the receipt by `gen_secant_w61e_figures.py`, which checks the receipt's SHA-256 before drawing.
 ```
 
-**Limits.** One seed (`20261105`) per model and one edited layer per model; no confidence interval across seeds. The receipt marks public benchmarks `NOT_RUN`, so it says nothing about task quality after healing. A separate public-benchmark receipt covers the surgically edited (not healed) checkpoints of 14 of these models; see the [paper, Section 4.2](PAPER.md#42-h100-stage-2-public-benchmarks-across-14-models). Its standalone `secant` CLI cross-check (`read` and `sanitize` on one shard) is `PASS` on 2 of 15 models and `HOLD` on the rest (13: exit `2` or a 120 s timeout in `read`); that cross-check is separate from the healing and calibration numbers above, which are all `PASS`.
+**Limits.**
+
+- One seed (`20261105`) per model and one edited layer per model; no confidence interval across seeds.
+- The receipt marks public benchmarks `NOT_RUN`, so it says nothing about task quality after healing.
+- A separate public-benchmark receipt covers the surgically edited (not healed) checkpoints of 14 of these models; see the [paper, Section 4.2](PAPER.md#42-h100-stage-2-public-benchmarks-across-14-models). Its standalone `secant` CLI cross-check (`read` and `sanitize` on one shard) is `PASS` on 2 of 15 models and `HOLD` on the rest (13: exit `2` or a 120 s timeout in `read`); that cross-check is separate from the healing and calibration numbers above, which are all `PASS`.

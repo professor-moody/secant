@@ -64,7 +64,8 @@ html.dark a[href^="#eq-"] {
   color: #38bdf8;
 }
 
-/* MyST wraps each table in this labelled scroll container. */
+/* MyST wraps each table in this labelled scroll container. Wide tables
+   scroll sideways inside it instead of squeezing columns to one word. */
 [aria-label="table content"] {
   max-width: 100%;
   min-width: 0;
@@ -72,13 +73,15 @@ html.dark a[href^="#eq-"] {
   overflow-x: auto;
   overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 8px;
 }
 
-/* Keep short identifiers and numerical tokens intact at narrow widths. */
 [aria-label="table content"] table {
   border-collapse: collapse;
   width: 100%;
-  min-width: 38rem;
+  min-width: 32rem;
+  margin: 0;
   table-layout: auto;
   font-size: 0.9rem;
   font-variant-numeric: lining-nums tabular-nums;
@@ -86,31 +89,96 @@ html.dark a[href^="#eq-"] {
 
 [aria-label="table content"] th,
 [aria-label="table content"] td {
-  padding: 0.7rem 0.9rem;
+  min-width: 6.5rem;
+  max-width: 34rem;
+  padding: 0.6rem 0.85rem;
   vertical-align: top;
   line-height: 1.5;
   white-space: normal;
   word-break: normal;
-  overflow-wrap: normal;
+  overflow-wrap: break-word;
   hyphens: none;
   border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+/* The first column usually names the row (a rule, file, or model). */
+[aria-label="table content"] th:first-child,
+[aria-label="table content"] td:first-child {
+  min-width: 8.5rem;
+}
+
+[aria-label="table content"] tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+[aria-label="table content"] tbody tr:nth-child(even) {
+  background: rgba(148, 163, 184, 0.05);
 }
 
 [aria-label="table content"] th {
   font-weight: 600;
   letter-spacing: 0.01em;
-  background: rgba(148, 163, 184, 0.08);
+  text-align: left;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+html.dark [aria-label="table content"] {
+  border-color: #30363d;
+}
+
+html.dark [aria-label="table content"] th {
+  background: rgba(148, 163, 184, 0.14);
 }
 
 [aria-label="table content"] .text-right {
   text-align: right;
 }
 
-/* Defensive styling for a code span introduced by a future table edit. */
-[aria-label="table content"] code {
-  padding: 0;
-  border: 0;
-  background: transparent;
+/* Inline code: a light pill that keeps identifiers readable and lets long
+   values such as SHA-256 digests wrap instead of widening the page. */
+[aria-label="table content"] code,
+article p > code,
+article li > code,
+article li > p > code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.12);
   color: inherit;
-  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.86em;
+  font-weight: 400;
+  font-variant-ligatures: none;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+html.dark [aria-label="table content"] code,
+html.dark article p > code,
+html.dark article li > code,
+html.dark article li > p > code {
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(148, 163, 184, 0.16);
+}
+
+/* Code blocks keep their own styling, without ligatures that merge "--". */
+pre code {
+  font-variant-ligatures: none;
+}
+
+/* MyST adds backticks around inline code by default; the pill replaces them. */
+[aria-label="table content"] code::before,
+[aria-label="table content"] code::after,
+article p code::before,
+article p code::after,
+article li code::before,
+article li code::after {
+  content: none;
+}
+
+/* Landing-page cards: equal height, clear hover state. */
+.myst-grid > * ,
+.sd-card {
+  height: 100%;
 }
