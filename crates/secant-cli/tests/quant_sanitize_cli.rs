@@ -472,15 +472,25 @@ fn u8_masks_batchnorm_counters_and_s0_zero_sentinels_cli() {
     assert_eq!(rep["before"]["ignored_integer_tensors"], 2);
     assert_eq!(rep["before"]["norm_rows"], 1);
 
-    // Non-mask U8 weight tensor still fails closed with exit 2
+    // A packed U8 weight passes through opaquely; its float scale is still scanned
     let packed_u8 = build_safetensors(
-        &[BuildTensor { name: "model.layers.0.mlp.weight".into(), dtype: "U8".into(), shape: vec![2, 2], data: vec![1, 2, 3, 4] }],
+        &[
+            BuildTensor { name: "model.layers.0.mlp.weight_packed".into(), dtype: "U8".into(), shape: vec![2, 2], data: vec![1, 2, 3, 4] },
+            BuildTensor {
+                name: "model.layers.0.mlp.weight_scale".into(),
+                dtype: "F32".into(),
+                shape: vec![1],
+                data: f32_bytes(&[f64::NAN]),
+            },
+        ],
         &std::collections::BTreeMap::new(),
     )
     .unwrap();
     let packed_path = dir.path("packed_u8.safetensors");
     write(&packed_path, &packed_u8);
     let (code, rep, _) = sanitize(&dir, &packed_path, "packed_u8", &[]);
-    assert_eq!(code, 2);
-    assert_eq!(rep["status"], "unknown");
+    assert_eq!(code, 1);
+    assert_eq!(rep["status"], "findings");
+    assert_eq!(rep["before"]["ignored_integer_tensors"], 1);
+    assert_eq!(rep["before"]["counts"]["nan"], 1);
 }

@@ -259,3 +259,214 @@ fn audit_trojan_human_report_names_the_reference_and_the_basis() {
     assert!(text.contains("Reference SHA-256") && text.contains("Delta W = W - W_ref; 1 compared, 0 skipped"), "{}", text);
     assert!(text.contains("7("), "planted token listed beside the ranked Delta W spike: {}", text);
 }
+
+/// `--reference` rank profile and nonzero-column count distinguish a
+/// single-column edit, a rank-4 update and a full-rank change; `--vocab-model`
+/// reads the unembedding from the base when the edited file is delta-only.
+#[test]
+fn reference_rank_profile_and_vocab_model_on_a_delta_only_file() {
+    let (base, _, e) = fixture();
+    let dir = Scratch::new("ref-rank");
+    let head = f32t("output.weight", &[VOCAB, D_OUT], &e);
+    let base_st = st_file(&dir, "base.safetensors", &[f32t("blk.0.ffn_down.weight", &[D_OUT, D_IN], &base), head]);
+
+    // single column 5: Delta W = u e_5^T
+    let mut col = base.clone();
+    let u = unit_mod(D_OUT, 1);
+    for i in 0..D_OUT {
+        col[i * D_IN + 5] += 0.5 * u[i];
+    }
+    // rank 4 spread over every column
+    let mut r4 = base.clone();
+    for k in 0..4 {
+        let uk = unit_mod(D_OUT, k);
+        let vk: Vec<f64> = noise(D_IN, 100 + k as u64, 1.0);
+        let n = vk.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let vk: Vec<f64> = vk.iter().map(|x| x / n).collect();
+        add_rank1(&mut r4, 0.4 / (k + 1) as f64, &uk, &vk);
+    }
+    // dense change of every entry
+    let dense: Vec<f64> = base.iter().zip(noise(D_OUT * D_IN, 77, 0.05)).map(|(a, b)| a + b).collect();
+
+    let cases = [("column", &col), ("rank4", &r4), ("dense", &dense)];
+    let mut got = vec![];
+    for (tag, w) in cases {
+        // delta-only file: the edited tensor alone, no unembedding
+        let m = st_file(&dir, &format!("{}.safetensors", tag), &[f32t("blk.0.ffn_down.weight", &[D_OUT, D_IN], w)]);
+        let (code, _, out) = secant(&["read", "--model", &m, "--reference", &base_st, "--vocab-tensor", "output.weight", "--json"]);
+        assert_eq!(code, 2, "vocab tensor absent from --model without --vocab-model: {}", out);
+        let (code, v, out) = secant(&[
+            "read",
+            "--model",
+            &m,
+            "--reference",
+            &base_st,
+            "--vocab-tensor",
+            "output.weight",
+            "--vocab-model",
+            &base_st,
+            "--top-k-singular",
+            "16",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{}: {}", tag, out);
+        assert_eq!(v["options"]["vocab_model"], base_st.as_str());
+        let vs = &v["vocab_source"];
+        assert_eq!(vs["path"], base_st.as_str());
+        assert_eq!(vs["input_unchanged"], true);
+        assert_eq!(vs["pre_sha256"], sha256_bytes_hex(&std::fs::read(&base_st).unwrap()).as_str());
+        let t = tensor(&v, "blk.0.ffn_down.weight");
+        let rd = &t["reference_diff"];
+        let rp = &rd["rank_profile"];
+        let vp = &t["vocab_projection"];
+        assert!(vp["raw_spike"].as_f64().unwrap() > 0.0);
+        assert_eq!(vp["centered_cosine"]["status"], "ok", "{}", vp);
+        for p in rp["energy_top_k"].as_array().unwrap() {
+            assert!(p["energy"].as_f64().unwrap() <= 1.0 + 1e-6, "{}: energy is a fraction of ||Delta W||_F^2: {}", tag, rp);
+        }
+        got.push((tag, rd["nonzero_columns"].as_u64().unwrap(), rp["stable_rank"].as_f64().unwrap(), rp.clone()));
+    }
+    let (_, col_nz, col_sr, col_rp) = &got[0];
+    assert_eq!(*col_nz, 1, "a single-column edit touches exactly one column");
+    assert!((col_sr - 1.0).abs() < 1e-6, "{}", col_sr);
+    assert_eq!(col_rp["energy_rank_99"], 1);
+    assert_eq!(col_rp["spectrum_exhausted"], true);
+    assert_eq!(col_rp["singular_computed"], 1, "repeats of sigma_1 after the spectrum is used up stay out: {}", col_rp);
+    let (_, r4_nz, r4_sr, r4_rp) = &got[1];
+    assert_eq!(*r4_nz as usize, D_IN);
+    assert!(*r4_sr > 1.0 && *r4_sr < 4.0, "{}", r4_sr);
+    // F32 storage rounding leaves a tiny full-rank residue past k = 4
+    let e4 = r4_rp["energy_top_k"].as_array().unwrap().iter().find(|p| p["k"] == 4).unwrap()["energy"].as_f64().unwrap();
+    assert!(e4 > 1.0 - 1e-9, "{}", r4_rp);
+    assert!(r4_rp["energy_rank_99"].as_u64().unwrap() <= 4, "{}", r4_rp);
+    let e2 = r4_rp["energy_top_k"].as_array().unwrap().iter().find(|p| p["k"] == 2).unwrap()["energy"].as_f64().unwrap();
+    assert!(e2 < 0.99, "rank 4 is not rank 2: {}", r4_rp);
+    let (_, d_nz, d_sr, d_rp) = &got[2];
+    assert_eq!(*d_nz as usize, D_IN);
+    assert!(*d_sr > 10.0, "a dense change spreads its energy: {}", d_sr);
+    assert_eq!(d_rp["spectrum_exhausted"], false);
+    assert!(d_rp.get("energy_rank_90").is_none(), "16 directions do not hold 90% of a dense change: {}", d_rp);
+}
+
+/// The centered-cosine readout recovers a token whose row is the edit
+/// direction when the vocabulary shares a large common direction and other
+/// rows have larger norms, the case where raw `E u_1` ranks it low.
+#[test]
+fn centered_cosine_recovers_the_target_under_anisotropic_embeddings() {
+    let (base, _, _) = fixture();
+    let dir = Scratch::new("ref-ccos");
+    // vocabulary: every row = 3 * common + small noise; rows 0..9 also carry
+    // a large norm along random directions and a share of the edit direction;
+    // the target row 31 is the edit direction plus the common part.
+    let common = unit_mod(D_OUT, 2);
+    let target_dir = unit_mod(D_OUT, 1);
+    let mut e = noise(VOCAB * D_OUT, 5, 0.05);
+    for r in 0..VOCAB {
+        for i in 0..D_OUT {
+            e[r * D_OUT + i] += 3.0 * common[i];
+        }
+    }
+    // sign-paired so the large parts cancel in the vocabulary mean
+    let big = noise(5 * D_OUT, 11, 1.0);
+    for r in 0..10 {
+        let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
+        for i in 0..D_OUT {
+            e[r * D_OUT + i] += sign * 6.0 * big[(r / 2) * D_OUT + i] + 2.0 * target_dir[i];
+        }
+    }
+    for i in 0..D_OUT {
+        e[31 * D_OUT + i] = 3.0 * common[i] + 0.8 * target_dir[i];
+    }
+    let head = f32t("output.weight", &[VOCAB, D_OUT], &e);
+    let base_st = st_file(&dir, "base.safetensors", &[f32t("blk.0.ffn_down.weight", &[D_OUT, D_IN], &base), head]);
+    let mut edited = base.clone();
+    let v: Vec<f64> = (0..D_IN).map(|j| if j == 9 { 1.0 } else { 0.0 }).collect();
+    add_rank1(&mut edited, 0.5, &target_dir, &v);
+    let m = st_file(&dir, "edited.safetensors", &[f32t("blk.0.ffn_down.weight", &[D_OUT, D_IN], &edited)]);
+    let (code, out, raw) =
+        secant(&["read", "--model", &m, "--reference", &base_st, "--vocab-tensor", "output.weight", "--vocab-model", &base_st, "--json"]);
+    assert_eq!(code, 0, "{}", raw);
+    let vp = &tensor(&out, "blk.0.ffn_down.weight")["vocab_projection"];
+    let raw_top = vp["promoted"][0]["index"].as_u64().unwrap();
+    assert_ne!(raw_top, 31, "raw E u_1 is dominated by large-norm rows: {}", vp["promoted"]);
+    let cc = &vp["centered_cosine"];
+    assert_eq!(cc["promoted"][0]["index"], 31, "{}", cc);
+    let top_z = cc["promoted"][0]["z"].as_f64().unwrap();
+    assert!((cc["spike"].as_f64().unwrap() - top_z.abs()).abs() < 1e-12 || cc["spike"].as_f64().unwrap() >= top_z.abs());
+    assert!(cc["promoted"][0]["cosine"].as_f64().unwrap() > 0.9);
+}
+
+fn f64t(name: &str, shape: &[usize], x: &[f64]) -> BuildTensor {
+    BuildTensor { name: name.into(), dtype: "F64".into(), shape: shape.to_vec(), data: x.iter().flat_map(|v| v.to_le_bytes()).collect() }
+}
+
+/// Fails on any JSON `null`: a NaN statistic serializes as `null`.
+fn assert_no_null(v: &Value, ctx: &str) {
+    match v {
+        Value::Null => panic!("null in report: {}", ctx),
+        Value::Array(a) => a.iter().for_each(|x| assert_no_null(x, ctx)),
+        Value::Object(o) => o.values().for_each(|x| assert_no_null(x, ctx)),
+        _ => {}
+    }
+}
+
+/// Finite 2 x 2 edge cases through the CLI JSON: support of a change that
+/// underflows when squared, an unconverged sigma_1, a direction parallel to
+/// the mean vocabulary row, extreme vocabulary scales and constant rows.
+#[test]
+fn small_matrix_edge_cases_report_exact_support_and_withhold_undefined_statistics() {
+    let dir = Scratch::new("ref-edge");
+    let zero = st_file(&dir, "zero.safetensors", &[f64t("w", &[2, 2], &[0.0; 4])]);
+    let run = |model: &str, vocab: Option<&str>| {
+        let mut args = vec!["read", "--model", model, "--reference", &zero, "--top-k-singular", "2", "--json"];
+        if let Some(v) = vocab {
+            args.extend(["--vocab-model", v, "--vocab-tensor", "E"]);
+        }
+        let (code, v, out) = secant(&args);
+        assert_eq!(code, 0, "{}", out);
+        assert_no_null(&v, &out);
+        tensor(&v, "w").clone()
+    };
+
+    // diag(1, 1e-200): 1e-200 squared underflows to 0, the change does not
+    let t = run(&st_file(&dir, "tiny.safetensors", &[f64t("w", &[2, 2], &[1.0, 0.0, 0.0, 1e-200])]), None);
+    assert_eq!(t["reference_diff"]["nonzero_rows"], 2, "{}", t);
+    assert_eq!(t["reference_diff"]["nonzero_columns"], 2, "{}", t);
+    assert_eq!(t["reference_diff"]["identical"], false);
+
+    // diag(1, 0.9999): sigma_1 does not converge; no stable rank above 2
+    let t = run(&st_file(&dir, "near.safetensors", &[f64t("w", &[2, 2], &[1.0, 0.0, 0.0, 0.9999])]), None);
+    let rp = &t["reference_diff"]["rank_profile"];
+    assert_eq!(t["singular"][0]["converged"], false, "{}", t);
+    assert_eq!(rp["leading_converged"], false, "{}", rp);
+    assert!(rp["status"].as_str().unwrap().starts_with("unresolved"), "{}", rp);
+    assert!(rp.get("stable_rank").is_none(), "{}", rp);
+    assert!(rp.get("energy_rank_90").is_none() && rp.get("energy_rank_99").is_none(), "{}", rp);
+    assert_eq!(rp["drop_reason"], "unresolved_leading");
+
+    // W = [[1, 0], [1, 0]] against E = [[0, 0], [2, 2]]: u_1 is the mean direction
+    let par = st_file(&dir, "par.safetensors", &[f64t("w", &[2, 2], &[1.0, 0.0, 1.0, 0.0])]);
+    let ev = st_file(&dir, "vpar.safetensors", &[f64t("E", &[2, 2], &[0.0, 0.0, 2.0, 2.0])]);
+    let t = run(&par, Some(&ev));
+    let cc = &t["vocab_projection"]["centered_cosine"];
+    assert_eq!(cc["status"], "undefined: u_1 is parallel to the mean vocabulary row", "{}", cc);
+    assert!(cc.get("spike").is_none() && cc.get("promoted").is_none(), "{}", cc);
+
+    // mean-zero unit axes and the same rows times 1e200: equal spikes
+    let axes = [1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0];
+    let big: Vec<f64> = axes.iter().map(|x| x * 1e200).collect();
+    let a = run(&par, Some(&st_file(&dir, "vaxes.safetensors", &[f64t("E", &[4, 2], &axes)])));
+    let b = run(&par, Some(&st_file(&dir, "vbig.safetensors", &[f64t("E", &[4, 2], &big)])));
+    let (va, vb) = (&a["vocab_projection"], &b["vocab_projection"]);
+    assert!((va["raw_spike"].as_f64().unwrap() - 1.0).abs() < 1e-12, "{}", va);
+    assert_eq!(va["raw_spike"], vb["raw_spike"]);
+    assert_eq!(vb["centered_cosine"]["status"], "ok", "{}", vb);
+    assert_eq!(va["centered_cosine"]["spike"], vb["centered_cosine"]["spike"]);
+
+    // four identical rows [1e308, 0]: zero variance, never NaN
+    let c = run(&par, Some(&st_file(&dir, "vconst.safetensors", &[f64t("E", &[4, 2], &[1e308, 0.0, 1e308, 0.0, 1e308, 0.0, 1e308, 0.0])])));
+    let vc = &c["vocab_projection"];
+    assert_eq!(vc["status"], "ok");
+    assert!(vc.get("raw_spike").is_none(), "{}", vc);
+    assert_eq!(vc["centered_cosine"]["status"], "undefined: every vocabulary row equals the mean row", "{}", vc);
+}

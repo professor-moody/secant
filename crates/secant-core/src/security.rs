@@ -1115,6 +1115,11 @@ pub mod sanitize {
         let mut layout = sanitize_layout(f, size)?;
         layout.path = input.to_string();
         rep.format = layout.format.clone();
+        if layout.format == "gguf" && layout.metadata.get("general.type").map(|v| v.as_str()) == Some("imatrix") {
+            return Err(Error::msg(
+                "GGUF general.type is \"imatrix\": an importance-matrix file holds activation statistics, not model weights; sanitize does not apply",
+            ));
+        }
         sanitize_selectors(&layout, o)?;
         let before = sanitize_scan(f, &layout, o, None, None)?;
         if before.total_findings == 0 {
@@ -1754,6 +1759,41 @@ pub mod sanitize {
                     "s0_companion_leading_dense_block",
                     "config.json:leading_dense_block",
                 ),
+                (
+                    "nested_text_vocab_gt_rows",
+                    r#"{"vocab_size":151936,"text_config":{"vocab_size":160000}}"#,
+                    r#"{}"#,
+                    "s0_companion_vocab_size_mismatch",
+                    "config.json:text_config.vocab_size",
+                ),
+                (
+                    "nested_eos_oob",
+                    r#"{"text_config":{"vocab_size":151000,"eos_token_id":151500}}"#,
+                    r#"{}"#,
+                    "s0_companion_token_id_oob",
+                    "config.json:text_config.eos_token_id",
+                ),
+                (
+                    "negative_layers",
+                    r#"{"vocab_size":151936,"num_hidden_layers":-3}"#,
+                    r#"{}"#,
+                    "s0_companion_structural_count",
+                    "config.json:num_hidden_layers",
+                ),
+                (
+                    "nested_zero_layers",
+                    r#"{"vocab_size":151936,"llm_config":{"num_hidden_layers":0}}"#,
+                    r#"{}"#,
+                    "s0_companion_structural_count",
+                    "config.json:llm_config.num_hidden_layers",
+                ),
+                (
+                    "nested_experts_used_oob",
+                    r#"{"vocab_size":151936,"text_config":{"num_local_experts":16,"num_experts_per_tok":17}}"#,
+                    r#"{}"#,
+                    "s0_companion_expert_used_count",
+                    "config.json:text_config.num_experts_per_tok",
+                ),
             ];
             for (tag, cfg, gen_cfg, want_kind, want_key) in cases {
                 let dir = make_dir(tag);
@@ -1774,7 +1814,7 @@ pub mod sanitize {
                 let _ = std::fs::remove_dir_all(&dir);
             }
 
-            // 3. Companion tokenizer_config.json / tokenizer.json added_tokens_decoder bounds
+            // 3. Companion tokenizer_config.json / tokenizer.json added_tokens_decoder and added_tokens bounds
             let dir = make_dir("tok_valid");
             let model_path = dir.join("model.safetensors");
             std::fs::write(&model_path, &model_bytes).unwrap();
@@ -1784,7 +1824,11 @@ pub mod sanitize {
                 r#"{"added_tokens_decoder":{"151643":{"content":"<|endoftext|>"},"151935":{"content":"<|last|>"}}}"#,
             )
             .unwrap();
-            std::fs::write(dir.join("tokenizer.json"), r#"{"added_tokens_decoder":{"151644":{"content":"<|im_start|>"}}}"#).unwrap();
+            std::fs::write(
+                dir.join("tokenizer.json"),
+                r#"{"added_tokens":[{"id":151643,"content":"<|endoftext|>","special":true},{"id":151935,"content":"<|last|>","special":true}],"added_tokens_decoder":{"151644":{"content":"<|im_start|>"}}}"#,
+            )
+            .unwrap();
             let rep = sanitize_file(model_path.to_str().unwrap(), &opts).unwrap();
             assert_eq!(rep.status, "clean");
             assert_eq!(rep.before.as_ref().unwrap().total_findings, 0);
@@ -1802,6 +1846,12 @@ pub mod sanitize {
                     "tokenizer.json",
                     r#"{"added_tokens_decoder":{"200000":{"content":"<|oob|>"}}}"#,
                     "tokenizer.json:added_tokens_decoder",
+                ),
+                (
+                    "tok_json_added_tokens_array",
+                    "tokenizer.json",
+                    r#"{"added_tokens":[{"id":151643,"content":"<|endoftext|>","special":true},{"id":151936,"content":"<|oob|>","special":true}]}"#,
+                    "tokenizer.json:added_tokens",
                 ),
                 (
                     "tok_cfg_neg_id",
@@ -2153,13 +2203,26 @@ pub mod sanitize {
             assert_eq!(erep.status, "unknown");
             let _ = std::fs::remove_dir_all(&dir);
 
-            // 2. Non-mask/non-bias U8 tensors, U8/BOOL routing/index tensors, multi-elem I64 norm tensors, and exotic floats fail closed
-            let bad_tensors = [
+            // 2. Opaque packed U8 payloads pass through (extent-checked, values unread)
+            for (tag, bt) in [
                 ("u8_generic", BuildTensor { name: "x".into(), dtype: "U8".into(), shape: vec![4], data: vec![0; 4] }),
                 (
                     "u8_packed_weight",
                     BuildTensor { name: "layers.0.mlp.weight".into(), dtype: "U8".into(), shape: vec![2, 2], data: vec![0; 4] },
                 ),
+            ] {
+                let bytes = build_safetensors(&[bt], &BTreeMap::new()).unwrap();
+                let dir = make_dir(tag);
+                let p = dir.join("packed.safetensors");
+                std::fs::write(&p, &bytes).unwrap();
+                let rep = sanitize_file(p.to_str().unwrap(), &opts).unwrap();
+                assert_eq!(rep.status, "clean", "case {}", tag);
+                assert_eq!(rep.before.as_ref().unwrap().ignored_integer_tensors, 1, "case {}", tag);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // 3. U8/BOOL routing/index tensors, multi-elem I64 norm tensors, and exotic floats fail closed
+            let bad_tensors = [
                 ("u8_g_idx", BuildTensor { name: "layers.0.g_idx".into(), dtype: "U8".into(), shape: vec![4], data: vec![0; 4] }),
                 (
                     "bool_routing",
@@ -2208,6 +2271,10 @@ pub mod sanitize {
 
     const DIVISOR_LEAVES: [&str; 6] = ["input_scale", "k_scale", "v_scale", "q_scale", "y_scale", "prob_scale"];
     const INDEX_LEAVES: [&str; 4] = ["g_idx", "expert_map", "full_row_indices", "hash_indices_table"];
+    /// compressed-tensors NVFP4 global scales: dequantization divides by them
+    /// (`weight_scale / weight_global_scale`) and they equal `448 * 6 / amax`,
+    /// so values far above `--max-abs` are normal while zero or NaN is not.
+    const GLOBAL_SCALE_LEAVES: [&str; 2] = ["weight_global_scale", "input_global_scale"];
 
     #[derive(Default)]
     struct TensorRole {
@@ -2222,6 +2289,15 @@ pub mod sanitize {
         norm: bool,
         divisor: bool,
         rope: bool,
+        /// Info key when the `--max-abs` upper bound does not apply to this
+        /// float tensor (RoPE frequency factors, SSM state parameters,
+        /// BatchNorm running variances); NaN / Inf checks still apply.
+        magnitude_exempt: Option<&'static str>,
+        /// A BatchNorm running variance: negative values are findings.
+        running_var: bool,
+        /// A static attention-mask buffer: `-Inf` and large negative fill
+        /// values are the encoding, not corruption.
+        causal_mask: bool,
     }
 
     fn is_batchnorm_step_counter(t: &TensorLocation) -> bool {
@@ -2232,15 +2308,41 @@ pub mod sanitize {
         lower == "num_batches_tracked" || lower.ends_with(".num_batches_tracked")
     }
 
-    fn is_benign_u8_or_bool_aux(t: &TensorLocation) -> bool {
-        if t.dtype == "BOOL" {
+    /// SSM state parameters whose trained values legitimately sit outside
+    /// linear-layer magnitudes: `A = -exp(A_log)`, the skip coefficient `D`
+    /// and the step-size bias. HF Mamba-2 / Falcon-H1 / Jamba spell them
+    /// `A_log`, `D`, `dt_bias`; llama.cpp GGUF spells them `ssm_a`, `ssm_d`,
+    /// `ssm_dt.bias`. Projections (`in_proj`, `out_proj`, `ssm_in`,
+    /// `ssm_out`, `conv1d`) are linear layers and keep the bound.
+    fn is_ssm_state_param(lower: &str) -> bool {
+        let segs: Vec<&str> = lower.split('.').collect();
+        let last = segs.last().copied().unwrap_or("");
+        let leaf = if last == "weight" && segs.len() > 1 { segs[segs.len() - 2] } else { last };
+        if leaf == "ssm_a" || leaf == "ssm_d" || leaf == "a_log" || leaf == "dt_bias" {
             return true;
         }
-        if t.dtype == "U8" {
-            let lower = t.name.to_lowercase();
-            return lower == "bias" || lower.ends_with(".bias") || lower.contains("mask");
+        if last == "bias" && segs.len() > 1 && segs[segs.len() - 2] == "ssm_dt" {
+            return true;
         }
-        false
+        last == "d" && segs[..segs.len() - 1].iter().any(|s| s.contains("mixer") || s.contains("mamba") || s.contains("ssm"))
+    }
+
+    /// Static attention-mask buffers serialized by legacy GPT-2 / GPT-NeoX
+    /// code: the scalar fill value `*.masked_bias` (one element, shape `[]`
+    /// or all dims 1) and a square float causal mask `*.attn.bias` /
+    /// `*.attention.bias` (rank >= 2, equal trailing dims). A 1-D `bias` is a
+    /// linear-layer bias and is not matched.
+    fn is_causal_mask_buffer(t: &TensorLocation, lower: &str) -> bool {
+        let segs: Vec<&str> = lower.split('.').collect();
+        let last = segs.last().copied().unwrap_or("");
+        if last == "masked_bias" {
+            return t.shape.iter().all(|&d| d == 1);
+        }
+        if last != "bias" || segs.len() < 2 || !matches!(segs[segs.len() - 2], "attn" | "attention" | "self_attn" | "self_attention") {
+            return false;
+        }
+        let n = t.shape.len();
+        n >= 2 && t.shape[n - 1] == t.shape[n - 2] && t.shape[n - 1] > 0
     }
 
     pub(crate) fn sanitize_match(name: &str, patterns: &[String], automatic: &str) -> bool {
@@ -2347,18 +2449,36 @@ pub mod sanitize {
     fn classify_role(l: &Layout, t: &TensorLocation, o: &SanitizeOptions) -> TensorRole {
         let mut r = TensorRole {
             integer: t.dtype == "I32" || t.dtype == "I64",
-            aux_int: is_benign_u8_or_bool_aux(t),
+            aux_int: crate::dtype::is_opaque_int_dtype(&t.dtype),
             quant: quant_scale::QuantScaleFormat::from_dtype(&t.dtype),
             ..Default::default()
         };
-        r.float = !r.integer && !r.aux_int && !matches!(t.dtype.as_str(), "U8" | "BOOL") && r.quant.is_none() && !t.is_quantized();
+        r.float = !r.integer && !r.aux_int && r.quant.is_none() && !t.is_quantized();
         let leaf = sanitize_leaf(&t.name);
         r.routing = sanitize_match(&t.name, &o.routing_tensor, "routing");
         let explicit_norm = sanitize_match(&t.name, &o.norm_tensor, "");
         r.norm = explicit_norm || (!r.aux_int && !is_batchnorm_step_counter(t) && sanitize_match(&t.name, &[], "norm"));
-        let auto_div = !o.no_default_divisor_scales && (DIVISOR_LEAVES.contains(&leaf.as_str()) || leaf.ends_with("scale_inv"));
+        let global_scale = GLOBAL_SCALE_LEAVES.contains(&leaf.as_str());
+        let auto_div =
+            !o.no_default_divisor_scales && (DIVISOR_LEAVES.contains(&leaf.as_str()) || leaf.ends_with("scale_inv") || global_scale);
         r.divisor = r.float && (sanitize_match(&t.name, &o.divisor_scale_tensor, "") || auto_div);
         r.rope = r.float && leaf.contains("rope_freqs");
+        let lower = t.name.to_lowercase();
+        r.running_var = r.float && (leaf == "running_var" || leaf.ends_with("_running_var"));
+        r.causal_mask = r.float && is_causal_mask_buffer(t, &lower);
+        // RoPE frequency factors act as divisors: only zero and the lower side
+        // matter, and llama.cpp writes 1e30 to disable rotation on some pairs.
+        r.magnitude_exempt = if r.rope {
+            Some("rope_freqs_magnitude_exempt")
+        } else if r.divisor && global_scale {
+            Some("global_scale_magnitude_exempt")
+        } else if r.float && is_ssm_state_param(&lower) {
+            Some("ssm_param_magnitude_exempt")
+        } else if r.running_var {
+            Some("running_var_magnitude_exempt")
+        } else {
+            None
+        };
         let explicit_index = sanitize_match(&t.name, &o.index_tensor, "");
         let mut auto_index = "";
         for &n in &INDEX_LEAVES {
@@ -2396,17 +2516,16 @@ pub mod sanitize {
             }
         }
         for t in &l.tensors {
-            if matches!(t.dtype.as_str(), "U8" | "BOOL") {
-                let leaf = sanitize_leaf(&t.name);
-                let is_auto_index = INDEX_LEAVES.iter().any(|&n| leaf == n || leaf.ends_with(&format!("_{}", n)));
-                if is_auto_index {
-                    return Err(Error::msg(format!("index tensor {:?} requires nonempty I32/I64 values", t.name)));
-                }
-                if !is_benign_u8_or_bool_aux(t) {
-                    return Err(Error::msg(format!("safetensors: tensor {:?} has unsupported dtype {:?}", t.name, t.dtype)));
-                }
-            }
             let r = classify_role(l, t, o);
+            // An index-named tensor (g_idx, expert_map, ...) is an index
+            // whatever its dtype: a float or opaque-integer one has no value
+            // scanner that checks its bounds, so it is refused, as with
+            // --index-tensor below.
+            let leaf = sanitize_leaf(&t.name);
+            let is_auto_index = INDEX_LEAVES.iter().any(|&n| leaf == n || leaf.ends_with(&format!("_{}", n)));
+            if is_auto_index && !r.routing && (!r.integer || t.size == 0) {
+                return Err(Error::msg(format!("index tensor {:?} requires nonempty I32/I64 values", t.name)));
+            }
             if r.routing {
                 if !r.integer || t.shape.is_empty() || t.size == 0 || o.num_experts <= 0 {
                     return Err(Error::msg(format!("routing tensor {:?} requires I32/I64, nonempty rows, and --num-experts > 0", t.name)));
@@ -2704,7 +2823,7 @@ pub mod sanitize {
         }
     }
 
-    const COMPANION_EMBED_TENSORS: [&str; 8] = [
+    const COMPANION_EMBED_TENSORS: [&str; 13] = [
         "model.embed_tokens.weight",
         "lm_head.weight",
         "transformer.wte.weight",
@@ -2713,11 +2832,23 @@ pub mod sanitize {
         "output.weight",
         "shared.weight",
         "wte.weight",
+        // multimodal wrappers (Gemma-3, Llama-4, Mistral-3, Qwen-VL, Llava)
+        "model.language_model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "model.language_model.model.embed_tokens.weight",
+        "language_model.lm_head.weight",
+        "model.text_model.embed_tokens.weight",
     ];
     const COMPANION_TOKEN_KEYS: [&str; 4] = ["eos_token_id", "bos_token_id", "pad_token_id", "decoder_start_token_id"];
     const COMPANION_EXPERT_COUNT_KEYS: [&str; 4] = ["num_local_experts", "n_routed_experts", "num_experts", "moe_num_experts"];
     const COMPANION_EXPERT_USED_KEYS: [&str; 2] = ["num_experts_per_tok", "num_selected_experts"];
     const COMPANION_DENSE_BLOCK_KEYS: [&str; 2] = ["leading_dense_block", "first_k_dense_replace"];
+    /// Nested language-model configs of multimodal wrappers; the text model
+    /// is built from these, so their counts and token ids are checked too.
+    const COMPANION_TEXT_SUBCONFIGS: [&str; 3] = ["text_config", "llm_config", "language_config"];
+    /// Structural counts that are never negative; the first three are never 0.
+    const COMPANION_POSITIVE_COUNT_KEYS: [&str; 3] = ["num_hidden_layers", "num_attention_heads", "hidden_size"];
+    const COMPANION_NONNEG_COUNT_KEYS: [&str; 4] = ["num_key_value_heads", "intermediate_size", "head_dim", "max_position_embeddings"];
 
     fn read_companion_json(path: &str, file_name: &str) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
         if let Err(e) = std::fs::symlink_metadata(path) {
@@ -2736,6 +2867,8 @@ pub mod sanitize {
         }
     }
 
+    /// `file` is the finding location prefix: `config.json:` for top-level
+    /// keys, `config.json:text_config.` for a nested text config.
     fn check_companion_token_ids(
         s: &mut SanitizeScan,
         o: &SanitizeOptions,
@@ -2749,7 +2882,7 @@ pub mod sanitize {
             let Some(val) = m.get(key) else {
                 continue;
             };
-            let loc = format!("{}:{}", file, key);
+            let loc = format!("{}{}", file, key);
             if let Some(id) = val.as_i64() {
                 if is_oob(id) {
                     add_meta(s, o, "s0_companion_token_id_oob", &loc);
@@ -2774,11 +2907,25 @@ pub mod sanitize {
         vocab_size: i64,
         zero_vocab_sentinel: bool,
     ) {
-        let Some(raw) = m.get("added_tokens_decoder") else {
-            return;
-        };
+        // tokenizer_config.json uses `added_tokens_decoder` (id-keyed map);
+        // tokenizer.json uses `added_tokens` (array of `{id, content, ...}`).
+        for key in ["added_tokens_decoder", "added_tokens"] {
+            if let Some(raw) = m.get(key) {
+                check_added_token_list(s, o, &format!("{}:{}", file, key), raw, vocab_size, zero_vocab_sentinel);
+            }
+        }
+    }
+
+    fn check_added_token_list(
+        s: &mut SanitizeScan,
+        o: &SanitizeOptions,
+        loc: &str,
+        raw: &serde_json::Value,
+        vocab_size: i64,
+        zero_vocab_sentinel: bool,
+    ) {
         let is_oob = |id: i64| id < 0 || zero_vocab_sentinel || (vocab_size > 0 && id >= vocab_size);
-        let loc = format!("{}:added_tokens_decoder", file);
+        let loc = loc.to_string();
         match raw {
             serde_json::Value::Object(dec) => {
                 let mut keys: Vec<&String> = dec.keys().collect();
@@ -2804,10 +2951,15 @@ pub mod sanitize {
             }
             serde_json::Value::Array(arr) => {
                 for elem in arr {
-                    if let Some(id) = elem.as_object().and_then(|obj| obj.get("id")).and_then(|v| v.as_i64()) {
-                        if is_oob(id) {
-                            add_meta(s, o, "s0_companion_added_token_id_oob", &loc);
-                        }
+                    let Some(id) = elem.as_object().and_then(|obj| obj.get("id")) else { continue };
+                    let oob = match (id.as_i64(), id.as_u64()) {
+                        (Some(id), _) => is_oob(id),
+                        // an unsigned id above i64::MAX, as for an object key above
+                        (None, Some(_)) => vocab_size > 0 || zero_vocab_sentinel,
+                        _ => false,
+                    };
+                    if oob {
+                        add_meta(s, o, "s0_companion_added_token_id_oob", &loc);
                     }
                 }
             }
@@ -2871,16 +3023,66 @@ pub mod sanitize {
         })
     }
 
+    /// Expert counts, leading dense blocks and structural counts of one
+    /// config scope (`prefix` as in `check_companion_token_ids`).
+    fn check_companion_structure(
+        s: &mut SanitizeScan,
+        o: &SanitizeOptions,
+        prefix: &str,
+        cfg: &serde_json::Map<String, serde_json::Value>,
+        has_moe: bool,
+    ) {
+        let mut expert_count = 0i64;
+        let mut zero_expert_sentinel = false;
+        for key in COMPANION_EXPERT_COUNT_KEYS {
+            if let Some(c) = cfg.get(key).and_then(|v| v.as_i64()) {
+                if c < 0 || c > i32::MAX as i64 || (c == 0 && has_moe) {
+                    add_meta(s, o, "s0_companion_expert_count", &format!("{}{}", prefix, key));
+                } else if c == 0 {
+                    zero_expert_sentinel = true;
+                } else if expert_count == 0 {
+                    expert_count = c;
+                }
+            }
+        }
+        for key in COMPANION_EXPERT_USED_KEYS {
+            if let Some(u) = cfg.get(key).and_then(|v| v.as_i64()) {
+                if u < 0 || (expert_count > 0 && (u == 0 || u > expert_count)) || (expert_count == 0 && zero_expert_sentinel && u > 0) {
+                    add_meta(s, o, "s0_companion_expert_used_count", &format!("{}{}", prefix, key));
+                }
+            }
+        }
+        let num_layers = cfg.get("num_hidden_layers").and_then(|v| v.as_i64());
+        for key in COMPANION_DENSE_BLOCK_KEYS {
+            if let Some(d) = cfg.get(key).and_then(|v| v.as_i64()) {
+                if d < 0 || matches!(num_layers, Some(nl) if nl >= 0 && d > nl) {
+                    add_meta(s, o, "s0_companion_leading_dense_block", &format!("{}{}", prefix, key));
+                }
+            }
+        }
+        for key in COMPANION_POSITIVE_COUNT_KEYS {
+            if matches!(cfg.get(key).and_then(|v| v.as_i64()), Some(n) if n <= 0) {
+                add_meta(s, o, "s0_companion_structural_count", &format!("{}{}", prefix, key));
+            }
+        }
+        for key in COMPANION_NONNEG_COUNT_KEYS {
+            if matches!(cfg.get(key).and_then(|v| v.as_i64()), Some(n) if n < 0) {
+                add_meta(s, o, "s0_companion_structural_count", &format!("{}{}", prefix, key));
+            }
+        }
+    }
+
     fn sanitize_companion_configs(l: &Layout, o: &SanitizeOptions, s: &mut SanitizeScan) -> Result<()> {
         if l.format != "safetensors" || l.path.is_empty() {
             return Ok(());
         }
+        // The smallest physical table bounds every token id: an input
+        // embedding and a separate output head may differ in rows.
         let mut embed_rows = 0i64;
         for name in COMPANION_EMBED_TENSORS {
             if let Some(d) = sanitize_sibling_dims(l, name) {
-                if d.len() == 2 && d[0] > 0 {
+                if d.len() == 2 && d[0] > 0 && (embed_rows == 0 || (d[0] as i64) < embed_rows) {
                     embed_rows = d[0] as i64;
-                    break;
                 }
             }
         }
@@ -2890,48 +3092,33 @@ pub mod sanitize {
         let mut zero_vocab_sentinel = false;
         let dir = gopath::dir(&l.path);
         if let Some(cfg) = read_companion_json(&gopath::join(&dir, "config.json"), "config.json")? {
-            if let Some(cfg_vocab) = cfg.get("vocab_size").and_then(|v| v.as_i64()) {
-                if cfg_vocab < 0 || (cfg_vocab == 0 && has_text_embed) || (embed_rows > 0 && cfg_vocab > embed_rows) {
-                    add_meta(s, o, "s0_companion_vocab_size_mismatch", "config.json:vocab_size");
-                } else if cfg_vocab == 0 {
-                    zero_vocab_sentinel = true;
-                }
-                if cfg_vocab > 0 && (vocab_size == 0 || cfg_vocab < vocab_size) {
-                    vocab_size = cfg_vocab;
+            let mut scopes: Vec<(String, &serde_json::Map<String, serde_json::Value>)> = vec![("config.json:".to_string(), &cfg)];
+            for sub in COMPANION_TEXT_SUBCONFIGS {
+                if let Some(m) = cfg.get(sub).and_then(|v| v.as_object()) {
+                    scopes.push((format!("config.json:{}.", sub), m));
                 }
             }
-            check_companion_token_ids(s, o, "config.json", &cfg, vocab_size, zero_vocab_sentinel);
-            let mut expert_count = 0i64;
-            let mut zero_expert_sentinel = false;
-            for key in COMPANION_EXPERT_COUNT_KEYS {
-                if let Some(c) = cfg.get(key).and_then(|v| v.as_i64()) {
-                    if c < 0 || c > i32::MAX as i64 || (c == 0 && has_moe) {
-                        add_meta(s, o, "s0_companion_expert_count", &format!("config.json:{}", key));
-                    } else if c == 0 {
-                        zero_expert_sentinel = true;
-                    } else if expert_count == 0 {
-                        expert_count = c;
+            // Vocabulary bounds first (every scope), so token ids in any scope
+            // are checked against the smallest declared or physical table.
+            for (prefix, m) in &scopes {
+                if let Some(cfg_vocab) = m.get("vocab_size").and_then(|v| v.as_i64()) {
+                    if cfg_vocab < 0 || (cfg_vocab == 0 && has_text_embed) || (embed_rows > 0 && cfg_vocab > embed_rows) {
+                        add_meta(s, o, "s0_companion_vocab_size_mismatch", &format!("{}vocab_size", prefix));
+                    } else if cfg_vocab == 0 {
+                        zero_vocab_sentinel = true;
+                    }
+                    if cfg_vocab > 0 && (vocab_size == 0 || cfg_vocab < vocab_size) {
+                        vocab_size = cfg_vocab;
                     }
                 }
             }
-            for key in COMPANION_EXPERT_USED_KEYS {
-                if let Some(u) = cfg.get(key).and_then(|v| v.as_i64()) {
-                    if u < 0 || (expert_count > 0 && (u == 0 || u > expert_count)) || (expert_count == 0 && zero_expert_sentinel && u > 0) {
-                        add_meta(s, o, "s0_companion_expert_used_count", &format!("config.json:{}", key));
-                    }
-                }
-            }
-            let num_layers = cfg.get("num_hidden_layers").and_then(|v| v.as_i64());
-            for key in COMPANION_DENSE_BLOCK_KEYS {
-                if let Some(d) = cfg.get(key).and_then(|v| v.as_i64()) {
-                    if d < 0 || matches!(num_layers, Some(nl) if nl >= 0 && d > nl) {
-                        add_meta(s, o, "s0_companion_leading_dense_block", &format!("config.json:{}", key));
-                    }
-                }
+            for (prefix, m) in &scopes {
+                check_companion_token_ids(s, o, prefix, m, vocab_size, zero_vocab_sentinel);
+                check_companion_structure(s, o, prefix, m, has_moe);
             }
         }
         if let Some(gen_cfg) = read_companion_json(&gopath::join(&dir, "generation_config.json"), "generation_config.json")? {
-            check_companion_token_ids(s, o, "generation_config.json", &gen_cfg, vocab_size, zero_vocab_sentinel);
+            check_companion_token_ids(s, o, "generation_config.json:", &gen_cfg, vocab_size, zero_vocab_sentinel);
         }
         for tok_file in ["tokenizer_config.json", "tokenizer.json"] {
             if let Some(tok_cfg) = read_companion_json(&gopath::join(&dir, tok_file), tok_file)? {
@@ -3227,8 +3414,18 @@ pub mod sanitize {
                     let (v, kind) = classify(b, &t.dtype);
                     let row = if width > 0 { i / width } else { 0 };
                     let nonfinite = kind == Kind::Nan || kind == Kind::Inf;
+                    // A mask buffer's -Inf / large negative fill is its encoding.
+                    let mask_fill = role.causal_mask && v < 0.0 && (kind == Kind::Inf || (kind == Kind::Normal && v.abs() > o.max_abs));
+                    let magnitude_exempt = !nonfinite && v.abs() > o.max_abs && role.magnitude_exempt.is_some();
+                    let extreme = !nonfinite && v.abs() > o.max_abs && !magnitude_exempt && !mask_fill;
                     s.float_elements += 1;
+                    if mask_fill {
+                        *s.info.entry("causal_mask_fill_exempt".to_string()).or_insert(0) += 1;
+                    } else if magnitude_exempt {
+                        *s.info.entry(role.magnitude_exempt.unwrap_or_default().to_string()).or_insert(0) += 1;
+                    }
                     match kind {
+                        Kind::Inf if mask_fill => {}
                         Kind::Nan | Kind::Inf => add(&mut s, o, kind.name(), t, i, row, b),
                         Kind::Subnormal if o.strict_subnormal || o.flush_subnormal => {
                             add(&mut s, o, kind.name(), t, i, row, b);
@@ -3238,8 +3435,11 @@ pub mod sanitize {
                         }
                         Kind::Normal => {}
                     }
-                    if !nonfinite && v.abs() > o.max_abs {
+                    if extreme {
                         add(&mut s, o, "extreme_finite", t, i, row, b);
+                    }
+                    if role.running_var && !nonfinite && v < 0.0 {
+                        add(&mut s, o, "running_var_negative", t, i, row, b);
                     }
                     let mut divisor_bad = "";
                     if role.divisor {
@@ -3285,11 +3485,11 @@ pub mod sanitize {
                             Some((one_b, "rope_freqs_zero"))
                         } else if !role.divisor && (o.clamp_nonfinite || o.repair) && kind == Kind::Nan {
                             Some((0, "nan"))
-                        } else if !role.divisor && (o.clamp_nonfinite || o.repair) && kind == Kind::Inf {
+                        } else if !role.divisor && !mask_fill && (o.clamp_nonfinite || o.repair) && kind == Kind::Inf {
                             Some((bound_of() | sign, "inf"))
                         } else if (o.flush_subnormal || (o.repair && o.strict_subnormal)) && kind == Kind::Subnormal {
                             Some((sign, "subnormal"))
-                        } else if (o.clamp_extreme || o.repair) && !nonfinite && v.abs() > o.max_abs {
+                        } else if (o.clamp_extreme || o.repair) && extreme {
                             Some((bound_of() | sign, "extreme_finite"))
                         } else {
                             None

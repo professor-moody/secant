@@ -4,8 +4,8 @@ use secant_core::read::{read_model, ReadOptions};
 
 #[derive(ClapArgs, Debug)]
 #[command(
-    long_about = "Read selected weights without inference: Frobenius norms, leading singular values, high-energy columns and optional vocabulary projections. Anomaly flags are informational and retain exit status 0.\n\n--marchenko-pastur adds, per 2-D tensor, the bulk edge sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) of an i.i.d. matrix with the same energy (the computed outliers removed) and the spike ratio sigma_1/sigma_MP, plus a report-level ranking that carries the top promoted vocabulary tokens when --vocab-tensor is given. Trained weights are not i.i.d.: compare ratios across layers or against the base checkpoint.\n\n--reference <base> subtracts the same-named tensor of a trusted base checkpoint (identical logical shape; float or Q8_0/Q4_K; GGUF and SafeTensors may be mixed) before any analysis, so Frobenius norm, column statistics, anomalies, singular spectrum, bulk edge and the u_1 vocabulary projection describe Delta W = W - W_ref. A tensor the reference lacks or holds with another shape is reported skipped, never compared. The vocab tensor is read from --model.",
-    after_help = "Examples:\n  secant read --model model.gguf --tensor 'blk.0.*' --top-k-singular 4\n  secant read --model model.safetensors --detect-anomalies --json\n  secant read --model model.gguf --marchenko-pastur --vocab-tensor output.weight --json\n  secant read --model edited.gguf --reference base.gguf --vocab-tensor output.weight --json"
+    long_about = "Read selected weights without inference: Frobenius norms, leading singular values, high-energy columns and optional vocabulary projections. Anomaly flags are informational and retain exit status 0.\n\n--marchenko-pastur adds, per 2-D tensor, the bulk edge sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) of an i.i.d. matrix with the same energy (the computed outliers removed) and the spike ratio sigma_1/sigma_MP, plus a report-level ranking that carries the top promoted vocabulary tokens when --vocab-tensor is given. Trained weights are not i.i.d.: compare ratios across layers or against the base checkpoint.\n\n--reference <base> subtracts the same-named tensor of a trusted base checkpoint (identical logical shape; float or Q8_0/Q4_K; GGUF and SafeTensors may be mixed) before any analysis, so Frobenius norm, column statistics, anomalies, singular spectrum, bulk edge and the u_1 vocabulary projection describe Delta W = W - W_ref. A tensor the reference lacks or holds with another shape is reported skipped, never compared. Each compared tensor also carries reference_diff.nonzero_columns / nonzero_rows and a rank_profile: stable rank ||DW||_F^2 / sigma_1^2 and the cumulative energy of the computed singular values (raise --top-k-singular to 16 to resolve LoRA ranks up to 16).\n\nWith --vocab-tensor, vocab_projection keeps the raw z = E u_1 token lists and adds raw_spike (max |z - mean| / sd) and centered_cosine: rows centered on the mean vocabulary row and scaled to unit length, the mean direction removed from u_1, then z-scored cosines. Raw scores scale with row norms and the shared mean direction, which differ between model families; the centered cosine does not. The vocab tensor is read from --model, or from --vocab-model when given (a delta-only file holds no unembedding).",
+    after_help = "Examples:\n  secant read --model model.gguf --tensor 'blk.0.*' --top-k-singular 4\n  secant read --model model.safetensors --detect-anomalies --json\n  secant read --model model.gguf --marchenko-pastur --vocab-tensor output.weight --json\n  secant read --model edited.gguf --reference base.gguf --vocab-tensor output.weight --json\n  secant read --model delta.safetensors --reference base.safetensors --vocab-tensor model.embed_tokens.weight --vocab-model base.safetensors --top-k-singular 16 --json"
 )]
 pub struct Args {
     /// Input .gguf or .safetensors (read only)
@@ -38,6 +38,9 @@ pub struct Args {
     /// Trusted base checkpoint: statistics, spectrum and vocab projection are then of Delta W = W - W_ref (same tensor name and logical shape)
     #[arg(long, default_value = "")]
     reference: String,
+    /// Checkpoint that holds --vocab-tensor when --model has none (for example a delta-only file; pass the base)
+    #[arg(long, default_value = "")]
+    vocab_model: String,
     #[arg(long)]
     json: bool,
 }
@@ -56,6 +59,7 @@ pub fn run(a: &Args) -> i32 {
         mp_threshold: a.mp_threshold.unwrap_or(0.0),
         reference: a.reference.clone(),
         rank_k: 0,
+        vocab_model: a.vocab_model.clone(),
     };
     if a.mp_threshold == Some(0.0) {
         return usage("--mp-threshold must be > 0");
@@ -108,6 +112,7 @@ pub fn run(a: &Args) -> i32 {
                 .collect::<Vec<_>>(),
         );
         print_bulk(t);
+        print_delta_profile(t);
         if let Some(an) = &t.anomalies {
             if an.flagged {
                 print!(" ANOMALIES zero_rows={} collapsed_rows={} spike_cols={}", an.zero_rows, an.collapsed_rows, an.spike_cols);
@@ -125,6 +130,23 @@ pub fn run(a: &Args) -> i32 {
                     print!(" {}({:.3e})", e.index, e.value);
                 }
                 println!();
+                if let Some(c) = &v.centered_cosine {
+                    match c.spike {
+                        Some(sp) => {
+                            print!("      centered cosine: spike {:.3}; top |z|:", sp);
+                            let mut both: Vec<_> = c.promoted.iter().chain(c.suppressed.iter()).collect();
+                            both.sort_by(|x, y| {
+                                y.z.abs().partial_cmp(&x.z.abs()).unwrap_or(std::cmp::Ordering::Equal).then(x.index.cmp(&y.index))
+                            });
+                            both.dedup_by_key(|e| e.index);
+                            for e in both.iter().take(8) {
+                                print!(" {}(cos {:.3}, z {:.2})", e.index, e.cosine, e.z);
+                            }
+                            println!();
+                        }
+                        None => println!("      centered cosine: {}", c.status),
+                    }
+                }
             }
         }
     }
@@ -144,6 +166,29 @@ pub(crate) fn print_reference(rep: &secant_core::read::ReadReport) {
                 r.tensors_compared, r.tensors_skipped, rep.tensors_selected
             ),
         );
+    }
+}
+
+/// One human line for the `--reference` rank profile of a tensor.
+pub(crate) fn print_delta_profile(t: &secant_core::read::TensorSpectrum) {
+    let Some(d) = t.reference_diff.as_ref().filter(|d| d.status == "compared") else { return };
+    if let Some(n) = d.nonzero_columns {
+        print!(" DELTA nonzero_cols={}/{}", n, t.logical_in.max(if t.shape.len() <= 1 { t.elements as usize } else { 0 }));
+    }
+    if let Some(r) = &d.rank_profile {
+        match r.stable_rank {
+            Some(sr) => print!(" stable_rank={:.3}", sr),
+            None => print!(" rank_profile={:?}", r.status),
+        }
+        if !r.drop_reason.is_empty() && r.stable_rank.is_some() {
+            print!(" dropped={}({})", r.values_dropped, r.drop_reason);
+        }
+        for e in &r.energy_top_k {
+            print!(" E_{}={:.4}", e.k, e.energy);
+        }
+        if let Some(k) = r.energy_rank_99 {
+            print!(" rank99={}", k);
+        }
     }
 }
 

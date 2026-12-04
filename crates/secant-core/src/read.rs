@@ -79,6 +79,11 @@ pub struct ReadOptions {
     /// `top_k_singular` only, so enabling this never changes them.
     #[serde(skip_serializing_if = "is_zero")]
     pub rank_k: usize,
+    /// Secant extension (omitted when empty): read `vocab_tensor` from this
+    /// checkpoint instead of `model`. A delta-only file (only the edited
+    /// tensors) has no unembedding of its own; pass the base checkpoint.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vocab_model: String,
 }
 
 /// Default `sigma_1 / sigma_MP` flag threshold.
@@ -139,6 +144,164 @@ pub struct VocabProjection {
     pub suppressed: Vec<VecEntry>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// `max_t |z_t - mean(z)| / sd(z)` of the raw scores `z = E u_1` (population
+    /// sd): how far the most extreme token sits from the vocabulary bulk. Raw
+    /// scores scale with each row's norm and share the embedding's common
+    /// direction, so this is comparable only within one model family. Absent
+    /// when every raw score is equal to working precision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_spike: Option<f64>,
+    /// The same readout after removing row norms and the shared mean
+    /// direction (see [`CenteredCosine`]). Its maximum z-score still depends
+    /// on vocabulary size and on the score distribution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centered_cosine: Option<CenteredCosine>,
+}
+
+/// Geometry-normalized vocabulary readout of a direction `u` (unit, in the
+/// model dimension). With `mu` the mean vocabulary row:
+///
+/// * each row is centered and scaled to unit length, `e_t = (E_t - mu) / ||E_t - mu||`;
+/// * the mean direction is removed from `u`, `w = u - (u . mu_hat) mu_hat`, then `w` is scaled to unit length;
+/// * `c_t = e_t . w` is a cosine in [-1, 1], and `z_t = (c_t - mean(c)) / sd(c)`.
+///
+/// Row norms and the shared mean direction dominate raw `E u` in some
+/// families (a target token can rank past 1000 even when `u` is its own
+/// embedding row). `c_t` does not depend on row norms, and the mean
+/// component is removed from both sides. `spike = max_t |z_t|`. `status` is
+/// `undefined: ...` (no spike) when `u` is zero or parallel to `mu`, every
+/// row equals `mu`, or every cosine is equal, each to working precision.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CenteredCosine {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spike: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sd: Option<f64>,
+    /// Rows equal to the mean row to working precision (no direction); they
+    /// score `c_t = 0`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub degenerate_rows: usize,
+    /// Highest `c_t` first (ties by ascending index).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted: Vec<TokenScore>,
+    /// Lowest `c_t` first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<TokenScore>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenScore {
+    pub index: usize,
+    pub cosine: f64,
+    pub z: f64,
+}
+
+/// Per-vocabulary constants of [`CenteredCosine`], computed once per run.
+/// Every quantity is of `E / scale`, where `scale` is the largest `|E_ij|`, so
+/// no sum or sum of squares over finite rows can overflow.
+pub(crate) struct VocabGeometry {
+    scale: f64,
+    mean: Vec<f64>,
+    /// `||mu||`; 0 means there is no mean direction to remove (the mean row
+    /// is zero to working precision).
+    mean_norm: f64,
+    /// Bound on the rounding error of `mean` (Euclidean, scaled units).
+    mean_err: f64,
+    centered_norm: Vec<f64>,
+    /// Rows whose centered norm is within `mean_err` of 0: equal to the mean
+    /// row to working precision, so they have no direction.
+    degenerate: Vec<bool>,
+}
+
+/// Relative rounding-error bound of a float64 sum or dot product of `n` terms.
+fn roundoff(n: usize) -> f64 {
+    4.0 * n.max(1) as f64 * f64::EPSILON
+}
+
+impl VocabGeometry {
+    pub(crate) fn of(e: &Dense) -> Result<VocabGeometry> {
+        if e.rows == 0 || e.cols == 0 {
+            return Err(Error::msg(format!("vocab matrix is {} x {}; both dimensions must be positive", e.rows, e.cols)));
+        }
+        let mut buf = vec![0f64; e.cols];
+        let mut scale = 0f64;
+        for r in 0..e.rows {
+            e.row(r, &mut buf)?;
+            for x in &buf {
+                if !x.is_finite() {
+                    return Err(Error::msg("vocab matrix holds non-finite values; projection undefined"));
+                }
+                scale = scale.max(x.abs());
+            }
+        }
+        if scale == 0.0 {
+            scale = 1.0;
+        }
+        let mut mean = vec![0f64; e.cols];
+        for r in 0..e.rows {
+            e.row(r, &mut buf)?;
+            for (m, x) in mean.iter_mut().zip(&buf) {
+                *m += *x / scale;
+            }
+        }
+        let n = e.rows as f64;
+        for m in mean.iter_mut() {
+            *m /= n;
+        }
+        // Each scaled element is at most 1, so each mean component is off by
+        // at most `roundoff(rows)`.
+        let mean_err = roundoff(e.rows) * (e.cols as f64).sqrt();
+        let mut centered_norm = vec![0f64; e.rows];
+        let mut degenerate = vec![false; e.rows];
+        for r in 0..e.rows {
+            e.row(r, &mut buf)?;
+            let mut acc = 0f64;
+            for (x, m) in buf.iter().zip(&mean) {
+                let d = *x / scale - m;
+                let sq = d * d;
+                acc += sq;
+            }
+            centered_norm[r] = acc.sqrt();
+            degenerate[r] = centered_norm[r] <= mean_err;
+        }
+        let mut mean_norm = norm2_nf(&mean);
+        if mean_norm <= mean_err {
+            mean_norm = 0.0;
+        }
+        Ok(VocabGeometry { scale, mean, mean_norm, mean_err, centered_norm, degenerate })
+    }
+}
+
+/// Population mean and sd of `v` (finite values), then `max |v - mean| / sd`.
+/// The values are divided by `max |v|` before any sum, so the result does
+/// not depend on their scale and no sum of squares overflows. The spike is
+/// `None` when the values are equal to working precision: `sd` at most
+/// `floor` (the rounding error of each value, in the units of `v`) or at
+/// most `roundoff(n) * max |v|` (the rounding error of the mean).
+fn spike_of(v: &[f64], floor: f64) -> (f64, f64, Option<f64>) {
+    let scale = v.iter().fold(0f64, |a, x| a.max(x.abs()));
+    if v.is_empty() || scale == 0.0 || !scale.is_finite() {
+        return (0.0, 0.0, None);
+    }
+    let n = v.len() as f64;
+    let mut sum = 0f64;
+    for x in v {
+        sum += *x / scale;
+    }
+    let mean = sum / n;
+    let (mut ss, mut dev) = (0f64, 0f64);
+    for x in v {
+        let d = *x / scale - mean;
+        let sq = d * d;
+        ss += sq;
+        dev = dev.max(d.abs());
+    }
+    let sd = (ss / n).sqrt();
+    let spread = sd > roundoff(v.len()) && sd * scale > floor;
+    (mean * scale, sd * scale, if spread { Some(dev / sd) } else { None })
 }
 
 fn is_zero(v: &usize) -> bool {
@@ -223,6 +386,151 @@ pub struct ReferenceDiff {
     /// fine-tune). Absent when the delta is zero or has no computed spectrum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sigma1_energy_fraction: Option<f64>,
+    /// Logical input columns of `Delta W` holding any nonzero value. A
+    /// k-column edit (`compose --top-k`) reads exactly k here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonzero_columns: Option<usize>,
+    /// Logical output rows of `Delta W` holding any nonzero value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonzero_rows: Option<usize>,
+    /// Shape of the `Delta W` spectrum from the computed singular values.
+    /// Absent when the delta is zero or has no computed spectrum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank_profile: Option<RankProfile>,
+}
+
+/// How many directions `Delta W` occupies, from the leading singular values
+/// the run computed (`--top-k-singular`; `audit-trojan --rank-k` adds more).
+/// A rank-1 or single-column edit has `stable_rank` near 1 and
+/// `energy_top_k[k=1]` near 1; a rank-r LoRA merge reaches
+/// `energy_top_k[k=r]` near 1 (BF16 rounding of `W + B A` adds a small
+/// full-rank residue). A dense update spreads energy over more directions,
+/// but training every parameter sets no lower bound on the rank of any one
+/// tensor's update.
+#[derive(Debug, Clone, Serialize)]
+pub struct RankProfile {
+    /// `ok`, or `unresolved: <reason>` when `sigma_1` did not converge or is
+    /// inconsistent with the matrix size. An unresolved profile has no
+    /// `stable_rank`, energy curve or energy ranks.
+    pub status: String,
+    /// The power iteration for `sigma_1` met its convergence test.
+    pub leading_converged: bool,
+    /// Every computed singular value met its convergence test.
+    pub all_converged: bool,
+    /// `||Delta W||_F^2 / sigma_1^2`, in `[1, min(rows, cols)]`. Needs only a
+    /// converged `sigma_1`, so it does not depend on k.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_rank: Option<f64>,
+    /// Singular values the energy curve uses.
+    pub singular_computed: usize,
+    /// Computed values left out of the curve (see `drop_reason`).
+    #[serde(skip_serializing_if = "_z_usize")]
+    pub values_dropped: usize,
+    /// Why the curve stops before the last computed value:
+    /// `exhausted_repeat`: the curve already holds all of the energy, and
+    /// power iteration re-found an earlier direction after deflation used up
+    /// an exactly low-rank spectrum;
+    /// `unconverged_order`: a value exceeds its predecessor (or pushes the
+    /// energy past 1) before the energy is exhausted, so the order of the
+    /// computed values is unresolved and the curve ends at a lower bound;
+    /// `unresolved_leading`: `sigma_1` itself is unresolved (see `status`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub drop_reason: String,
+    /// Cumulative `sum_{i<=k} sigma_i^2 / ||Delta W||_F^2` at k = 1, 2, 4,
+    /// 8, 16, 32, 64 up to `singular_computed`, and at `singular_computed`.
+    /// A non-converged value after `sigma_1` under-estimates its singular
+    /// value (`all_converged` is then false), so the curve is a lower bound.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub energy_top_k: Vec<crate::rankk::EnergyPoint>,
+    /// Smallest k whose cumulative energy reaches 0.90 / 0.99; absent when
+    /// the curve does not reach it (the rank is then larger than
+    /// `singular_computed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_rank_90: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_rank_99: Option<usize>,
+    /// The curve holds all of the energy (to 1e-8): `Delta W` has exactly
+    /// `singular_computed` directions above the rank floor.
+    pub spectrum_exhausted: bool,
+}
+
+fn _z_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Relative slack for the prefix rule in [`rank_profile`].
+const PROFILE_SLACK: f64 = 1e-6;
+
+/// The rank profile of a `rows x cols` delta with Frobenius energy `frob_sq`
+/// and computed singular values `singular` in solver order (empty, zero
+/// energy or a zero `sigma_1` gives `None`).
+pub fn rank_profile(singular: &[SingularInfo], frob_sq: f64, rows: usize, cols: usize) -> Option<RankProfile> {
+    let first = singular.first()?;
+    if !frob_sq.is_finite() || frob_sq <= 0.0 || !first.sigma.is_finite() || first.sigma <= 0.0 {
+        return None;
+    }
+    let mut p = RankProfile {
+        status: "ok".into(),
+        leading_converged: first.converged,
+        all_converged: singular.iter().all(|s| s.converged),
+        stable_rank: None,
+        singular_computed: 0,
+        values_dropped: singular.len(),
+        drop_reason: "unresolved_leading".into(),
+        energy_top_k: vec![],
+        energy_rank_90: None,
+        energy_rank_99: None,
+        spectrum_exhausted: false,
+    };
+    let max_rank = rows.min(cols).max(1) as f64;
+    let stable = frob_sq / (first.sigma * first.sigma);
+    if !first.converged {
+        p.status = format!("unresolved: sigma_1 did not converge in {} iterations", first.iterations);
+        return Some(p);
+    }
+    if stable * (1.0 + PROFILE_SLACK) < 1.0 || stable > max_rank * (1.0 + PROFILE_SLACK) {
+        p.status = format!("unresolved: ||Delta W||_F^2 / sigma_1^2 = {} lies outside [1, {}]", stable, max_rank);
+        return Some(p);
+    }
+    let mut cum = Vec::with_capacity(singular.len());
+    let mut acc = 0f64;
+    let mut reason = "";
+    for (i, s) in singular.iter().enumerate() {
+        let x = s.sigma;
+        let sq = x * x;
+        let next = (acc + sq) / frob_sq;
+        let rises = i > 0 && x > singular[i - 1].sigma * (1.0 + PROFILE_SLACK);
+        if !x.is_finite() || rises || next > 1.0 + PROFILE_SLACK {
+            let exhausted = acc / frob_sq >= 1.0 - crate::rankk::EXHAUSTED_TOL;
+            reason = if exhausted { "exhausted_repeat" } else { "unconverged_order" };
+            break;
+        }
+        acc += sq;
+        cum.push(next);
+    }
+    let n = cum.len();
+    if n == 0 {
+        p.status = "unresolved: sigma_1^2 exceeds ||Delta W||_F^2".into();
+        return Some(p);
+    }
+    let mut energy_top_k: Vec<crate::rankk::EnergyPoint> = [1usize, 2, 4, 8, 16, 32, 64]
+        .iter()
+        .filter(|k| **k <= n)
+        .map(|k| crate::rankk::EnergyPoint { k: *k, energy: cum[k - 1] })
+        .collect();
+    if energy_top_k.last().map(|e| e.k) != Some(n) {
+        energy_top_k.push(crate::rankk::EnergyPoint { k: n, energy: cum[n - 1] });
+    }
+    let first_at = |th: f64| cum.iter().position(|e| *e >= th).map(|i| i + 1);
+    p.stable_rank = Some(stable.clamp(1.0, max_rank));
+    p.singular_computed = n;
+    p.values_dropped = singular.len() - n;
+    p.drop_reason = reason.into();
+    p.energy_top_k = energy_top_k;
+    p.energy_rank_90 = first_at(0.90);
+    p.energy_rank_99 = first_at(0.99);
+    p.spectrum_exhausted = cum[n - 1] >= 1.0 - crate::rankk::EXHAUSTED_TOL;
+    Some(p)
 }
 
 /// Report-level provenance of the reference checkpoint (bracket-hashed like
@@ -314,6 +622,10 @@ pub struct ReadReport {
     /// energy, by energy descending (ties by name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank_k_outliers: Option<Vec<crate::rankk::RankKOutlier>>,
+    /// Secant extension (`vocab_model`): identity of the checkpoint the
+    /// vocabulary tensor was read from (bracket-hashed like the model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vocab_source: Option<crate::lora::VocabSource>,
 }
 
 // ------------------------------------------------------------------ arithmetic
@@ -727,6 +1039,9 @@ fn analyze_tensor(
                 relative_delta: None,
                 identical: None,
                 sigma1_energy_fraction: None,
+                nonzero_columns: None,
+                nonzero_rows: None,
+                rank_profile: None,
             });
             m.minus(rdense)
         }
@@ -739,6 +1054,10 @@ fn analyze_tensor(
     let mut buf = vec![0f64; m.cols];
     let mut max_abs = 0f64;
     let mut nonfinite: i64 = 0;
+    // Support from the elements themselves: `x * x` underflows to 0 for
+    // `|x| < 1.5e-154`, which would drop a representable change.
+    let mut row_nz = vec![false; m.rows];
+    let mut col_nz = vec![false; m.cols];
     for (r, row_sum) in row_sq.iter_mut().enumerate() {
         m.row(r, &mut buf)?;
         let mut rs = 0f64;
@@ -746,6 +1065,10 @@ fn analyze_tensor(
             if x.is_nan() || x.is_infinite() {
                 nonfinite += 1;
                 continue;
+            }
+            if *x != 0.0 {
+                row_nz[r] = true;
+                col_nz[c] = true;
             }
             if x.abs() > max_abs {
                 max_abs = x.abs();
@@ -780,7 +1103,9 @@ fn analyze_tensor(
         let delta = total.sqrt();
         d.delta_frobenius = Some(delta);
         d.relative_delta = d.reference_frobenius.filter(|r| *r > 0.0).map(|r| delta / r);
-        d.identical = Some(delta == 0.0);
+        d.identical = Some(max_abs == 0.0);
+        d.nonzero_columns = Some(col_nz.iter().filter(|x| **x).count());
+        d.nonzero_rows = Some(row_nz.iter().filter(|x| **x).count());
     }
     let col_l2: Vec<f64> = col_sq.iter().map(|s| s.sqrt()).collect();
     for i in top_k_abs_indices(&col_l2, top_cols) {
@@ -838,6 +1163,8 @@ fn analyze_tensor(
     }
     if let Some(d) = spec.reference_diff.as_mut() {
         d.sigma1_energy_fraction = Some(trips[0].sigma * trips[0].sigma / total.max(f64::MIN_POSITIVE));
+        let infos: Vec<SingularInfo> = trips.iter().chain(extra.iter()).map(|t| t.info.clone()).collect();
+        d.rank_profile = rank_profile(&infos, total, m.rows, m.cols);
     }
     let (u1, v1) = (trips[0].u.clone(), trips[0].v.clone());
     spec.u1_norm = Some(norm2_nf(&u1));
@@ -874,6 +1201,9 @@ fn skip_for_reference(mut res: Analyzed, why: &str) -> Analyzed {
         relative_delta: None,
         identical: None,
         sigma1_energy_fraction: None,
+        nonzero_columns: None,
+        nonzero_rows: None,
+        rank_profile: None,
     });
     res
 }
@@ -892,21 +1222,80 @@ fn top_k_signed(v: &[f64], n: usize, largest: bool) -> Vec<usize> {
     idx
 }
 
-fn project_vocab_dense(e: &Dense, u: &[f64]) -> Result<VocabProjection> {
+fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabProjection> {
+    let d = e.cols;
+    let u_norm = norm2_nf(u);
+    // `w`: `u` without its mean-direction component. `w_tol` bounds its
+    // rounding error: the projection itself plus the angular error of the
+    // mean direction. A `w` within it has no direction of its own.
+    let mut w = u.to_vec();
+    let mut w_tol = roundoff(d) * u_norm;
+    if g.mean_norm > 0.0 {
+        let along = dot_nf(u, &g.mean) / g.mean_norm;
+        axpy_nf(&mut w, -along / g.mean_norm, &g.mean);
+        w_tol += u_norm * g.mean_err / g.mean_norm;
+    }
+    let w_norm = norm2_nf(&w);
+    let w_defined = w_norm > w_tol;
+    // `z` is the raw `E u` (bit-identical to the oracle); `zs = (E / scale) u`
+    // feeds the scale-free raw spike and cannot overflow.
     let mut z = vec![0f64; e.rows];
-    let mut buf = vec![0f64; e.cols];
-    for (r, zr) in z.iter_mut().enumerate() {
+    let mut zs = vec![0f64; e.rows];
+    let mut c = vec![0f64; e.rows];
+    let mut buf = vec![0f64; d];
+    let mut centered = vec![0f64; d];
+    let mut degenerate = 0usize;
+    for r in 0..e.rows {
         e.row(r, &mut buf)?;
-        *zr = dot_nf(&buf, u);
+        z[r] = dot_nf(&buf, u);
+        for x in buf.iter_mut() {
+            *x /= g.scale;
+        }
+        zs[r] = dot_nf(&buf, u);
+        if g.degenerate[r] {
+            degenerate += 1;
+            continue;
+        }
+        if w_defined {
+            for i in 0..d {
+                centered[i] = buf[i] - g.mean[i];
+            }
+            c[r] = (dot_nf(&centered, &w) / (g.centered_norm[r] * w_norm)).clamp(-1.0, 1.0);
+        }
     }
     let n = VOCAB_TOP_N.min(e.rows);
     let mut vp = VocabProjection { status: "ok".into(), vocab_size: e.rows, note: SIGN_CONVENTION.into(), ..Default::default() };
-    for i in top_k_signed(&z, n, true) {
-        vp.promoted.push(VecEntry { index: i, value: z[i] });
+    if z.iter().all(|x| x.is_finite()) {
+        for i in top_k_signed(&z, n, true) {
+            vp.promoted.push(VecEntry { index: i, value: z[i] });
+        }
+        for i in top_k_signed(&z, n, false) {
+            vp.suppressed.push(VecEntry { index: i, value: z[i] });
+        }
+    } else {
+        vp.note = format!("{} Raw scores E u_1 exceed the float64 range; the raw token lists are omitted.", SIGN_CONVENTION);
     }
-    for i in top_k_signed(&z, n, false) {
-        vp.suppressed.push(VecEntry { index: i, value: z[i] });
+    vp.raw_spike = spike_of(&zs, roundoff(d) * (d as f64).sqrt() * u_norm).2;
+    let mut cc = CenteredCosine { degenerate_rows: degenerate, ..Default::default() };
+    if u_norm == 0.0 {
+        cc.status = "undefined: u_1 is zero".into();
+    } else if degenerate == e.rows {
+        cc.status = "undefined: every vocabulary row equals the mean row".into();
+    } else if !w_defined {
+        cc.status = "undefined: u_1 is parallel to the mean vocabulary row".into();
+    } else {
+        let (mean, sd, spike) = spike_of(&c, roundoff(d));
+        cc.status = if spike.is_some() { "ok".into() } else { "undefined: every token has the same cosine".into() };
+        cc.mean = Some(mean);
+        cc.sd = Some(sd);
+        cc.spike = spike;
+        if spike.is_some() {
+            let score = |i: usize| TokenScore { index: i, cosine: c[i], z: (c[i] - mean) / sd };
+            cc.promoted = top_k_signed(&c, n, true).into_iter().map(score).collect();
+            cc.suppressed = top_k_signed(&c, n, false).into_iter().map(score).collect();
+        }
     }
+    vp.centered_cosine = Some(cc);
     Ok(vp)
 }
 
@@ -916,9 +1305,16 @@ fn dense_bytes(m: &[f64]) -> Vec<u8> {
 
 /// Project `u` (length `d_model`) through a vocabulary unembedding matrix
 /// `e` (row-major `[vocab x d_model]`): `z = E u`, returning the 16 most
-/// promoted and most suppressed token indices (ties by ascending index).
+/// promoted and most suppressed token indices (ties by ascending index),
+/// the raw spike and the [`CenteredCosine`] readout.
 pub fn project_vocab(e: &[f64], vocab: usize, d_model: usize, u: &[f64]) -> Result<VocabProjection> {
-    if e.len() != vocab * d_model || u.len() != d_model {
+    if vocab == 0 || d_model == 0 {
+        return Err(Error::msg(format!("project_vocab: E is {} x {}; both dimensions must be positive", vocab, d_model)));
+    }
+    if u.iter().any(|x| !x.is_finite()) {
+        return Err(Error::msg("project_vocab: u holds non-finite values"));
+    }
+    if vocab.checked_mul(d_model) != Some(e.len()) || u.len() != d_model {
         return Err(Error::msg(format!(
             "project_vocab: E has {} values, u has {}; expected {} x {} and {}",
             e.len(),
@@ -929,7 +1325,8 @@ pub fn project_vocab(e: &[f64], vocab: usize, d_model: usize, u: &[f64]) -> Resu
         )));
     }
     let bytes = dense_bytes(e);
-    project_vocab_dense(&Dense::plain("F64".into(), &bytes, vocab, d_model), u)
+    let d = Dense::plain("F64".into(), &bytes, vocab, d_model);
+    project_vocab_dense(&d, &VocabGeometry::of(&d)?, u)
 }
 
 /// One singular triplet of a dense matrix.
@@ -1113,6 +1510,9 @@ fn normalize(mut o: ReadOptions) -> Result<ReadOptions> {
         path_match(&o.tensor, "")?;
     }
     crate::rankk::validate_rank_k(o.rank_k)?;
+    if !o.vocab_model.is_empty() && o.vocab_tensor.is_empty() {
+        return Err(Error::msg("vocab-model requires vocab-tensor"));
+    }
     if o.marchenko_pastur {
         if o.mp_threshold == 0.0 {
             o.mp_threshold = MP_DEFAULT_THRESHOLD;
@@ -1225,6 +1625,7 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
         spectral_outliers: None,
         reference: None,
         rank_k_outliers: None,
+        vocab_source: None,
     };
 
     // `--reference`: map the base checkpoint read-only under the same bracket.
@@ -1272,9 +1673,32 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
     }
     rep.tensors_selected = selected.len();
 
-    let mut vocab: Option<Dense> = None;
+    // `--vocab-model`: a separate checkpoint holds the unembedding.
+    let vocab_file;
+    let mut vocab_md = None;
+    if !o.vocab_model.is_empty() {
+        let vf = open_regular_file(&o.vocab_model)?;
+        let vmd = vf.metadata()?;
+        let (vpre, _) = file_sha256(&o.vocab_model)?;
+        let vm = Model::open(&o.vocab_model).map_err(|e| Error::msg(format!("{}: {}", o.vocab_model, e)))?;
+        validate_strict(&vm.layout, vmd.len() as i64).map_err(|e| Error::msg(format!("{}: {}", o.vocab_model, e)))?;
+        rep.vocab_source = Some(crate::lora::VocabSource {
+            path: o.vocab_model.clone(),
+            tensor: o.vocab_tensor.clone(),
+            pre_sha256: vpre,
+            post_sha256: String::new(),
+            input_unchanged: false,
+        });
+        vocab_md = Some(vmd);
+        vocab_file = Some(vm);
+    } else {
+        vocab_file = None;
+    }
+    let mut vocab: Option<(Dense, VocabGeometry)> = None;
     if !o.vocab_tensor.is_empty() {
-        vocab = Some(load_vocab(&model, &o.vocab_tensor)?);
+        let d = load_vocab(vocab_file.as_ref().unwrap_or(&model), &o.vocab_tensor)?;
+        let g = VocabGeometry::of(&d)?;
+        vocab = Some((d, g));
     }
 
     let mut vec_dir: Option<String> = None;
@@ -1311,6 +1735,9 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
                     relative_delta: None,
                     identical: None,
                     sigma1_energy_fraction: None,
+                    nonzero_columns: None,
+                    nonzero_rows: None,
+                    rank_profile: None,
                 });
             }
             if a.spec.reference_diff.as_ref().is_some_and(|d| d.status == "compared") {
@@ -1325,7 +1752,7 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
         if a.spec.status == "ok" {
             rep.tensors_analyzed += 1;
         }
-        if let (Some(v), Some(u1)) = (&vocab, &a.u1) {
+        if let (Some((v, g)), Some(u1)) = (&vocab, &a.u1) {
             if u1.len() != v.cols {
                 a.spec.vocab = Some(VocabProjection {
                     status: format!(
@@ -1336,10 +1763,10 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
                     ..Default::default()
                 });
             } else {
-                a.spec.vocab = Some(project_vocab_dense(v, u1)?);
+                a.spec.vocab = Some(project_vocab_dense(v, g, u1)?);
             }
         }
-        if let (Some(v), Some(rk)) = (&vocab, a.spec.rank_k.as_mut()) {
+        if let (Some((v, _)), Some(rk)) = (&vocab, a.spec.rank_k.as_mut()) {
             if !a.uk.is_empty() {
                 rk.vocab = Some(crate::rankk::vocab_coherence(|r, b| v.row(r, b), v.rows, v.cols, &a.uk)?);
             }
@@ -1375,6 +1802,17 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
     };
     if !rep.input_unchanged {
         return Err(Error::msg("input changed while it was being read"));
+    }
+    if let (Some(vs), Some(vmd)) = (rep.vocab_source.as_mut(), vocab_md) {
+        let (vpost, _) = file_sha256(&o.vocab_model)?;
+        vs.post_sha256 = vpost;
+        vs.input_unchanged = match std::fs::metadata(&o.vocab_model) {
+            Ok(c) => c.dev() == vmd.dev() && c.ino() == vmd.ino() && vs.pre_sha256 == vs.post_sha256 && c.len() == vmd.len(),
+            Err(_) => false,
+        };
+        if !vs.input_unchanged {
+            return Err(Error::msg("vocab checkpoint changed while it was being read"));
+        }
     }
     if let (Some(ri), Some(rmd)) = (rep.reference.as_mut(), ref_md) {
         let (rpost, _) = file_sha256(&o.reference)?;
@@ -1524,6 +1962,232 @@ mod tests {
         let vp = project_vocab(&e, 4, 2, &[1.0, 0.0]).unwrap();
         assert_eq!(vp.promoted[0].index, 2);
         assert_eq!(vp.suppressed[0].index, 1);
+    }
+
+    fn lcg(n: usize, seed: u64) -> Vec<f64> {
+        let mut st = seed;
+        (0..n)
+            .map(|_| {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((st >> 11) as f64 / (1u64 << 53) as f64) - 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn centered_cosine_ignores_row_norms() {
+        let (v, d) = (40, 6);
+        let mut e = lcg(v * d, 3);
+        // rows 0 and 1 mirror each other around the mean m of rows 2.., so
+        // the vocabulary mean is m and rescaling both about m keeps it
+        let m: Vec<f64> = (0..d).map(|c| (2..v).map(|r| e[r * d + c]).sum::<f64>() / (v - 2) as f64).collect();
+        for c in 0..d {
+            e[d + c] = 2.0 * m[c] - e[c];
+        }
+        let u: Vec<f64> = {
+            let x = lcg(d, 9);
+            let n = norm2_nf(&x);
+            x.iter().map(|y| y / n).collect()
+        };
+        let base = project_vocab(&e, v, d, &u).unwrap().centered_cosine.unwrap();
+        assert_eq!(base.status, "ok");
+        let cos_of = |cc: &CenteredCosine, i: usize| cc.promoted.iter().chain(&cc.suppressed).find(|t| t.index == i).map(|t| t.cosine);
+        let mut scaled_pair = e.clone();
+        for c in 0..d {
+            scaled_pair[c] = m[c] + 25.0 * (e[c] - m[c]);
+            scaled_pair[d + c] = m[c] - 25.0 * (e[c] - m[c]);
+        }
+        let mut scaled_all = e.clone();
+        for x in scaled_all.iter_mut() {
+            *x *= 0.01;
+        }
+        for variant in [&scaled_pair, &scaled_all] {
+            let got = project_vocab(variant, v, d, &u).unwrap().centered_cosine.unwrap();
+            for i in 0..v {
+                if let (Some(a), Some(b)) = (cos_of(&got, i), cos_of(&base, i)) {
+                    assert!((a - b).abs() < 1e-12, "token {}: {} vs {}", i, a, b);
+                }
+            }
+        }
+        // the raw spike follows the rescaled rows
+        let raw0 = project_vocab(&e, v, d, &u).unwrap().raw_spike.unwrap();
+        let raw1 = project_vocab(&scaled_pair, v, d, &u).unwrap().raw_spike.unwrap();
+        assert!(raw1 > raw0);
+        // u along the mean only: undefined, never a number
+        let mut flat = vec![0.0; v * d];
+        for r in 0..v {
+            flat[r * d] = 1.0 + r as f64;
+        }
+        let cc = project_vocab(&flat, v, d, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap().centered_cosine.unwrap();
+        assert!(cc.status.starts_with("undefined"), "{}", cc.status);
+        assert!(cc.spike.is_none());
+    }
+
+    fn sv(sigmas: &[f64], converged: &[bool]) -> Vec<SingularInfo> {
+        sigmas.iter().zip(converged).map(|(s, c)| SingularInfo { sigma: *s, iterations: 1, converged: *c, residual: 0.0 }).collect()
+    }
+
+    #[test]
+    fn rank_profile_of_known_spectra() {
+        // rank 2 with sigma = 3, 1: stable rank 10/9, exhausted at k = 2
+        let p = rank_profile(&sv(&[3.0, 1.0], &[true; 2]), 10.0, 4, 4).unwrap();
+        assert_eq!(p.status, "ok");
+        assert!(p.leading_converged && p.all_converged);
+        assert!((p.stable_rank.unwrap() - 10.0 / 9.0).abs() < 1e-15);
+        assert_eq!(p.energy_rank_90, Some(1));
+        assert_eq!(p.energy_rank_99, Some(2));
+        assert!(p.spectrum_exhausted);
+        assert_eq!((p.values_dropped, p.drop_reason.as_str()), (0, ""));
+        assert_eq!(p.energy_top_k.iter().map(|e| e.k).collect::<Vec<_>>(), vec![1, 2]);
+        // 5 computed values of a larger matrix: curve at 1, 2, 4 and 5
+        let p = rank_profile(&sv(&[1.0; 5], &[true; 5]), 20.0, 32, 32).unwrap();
+        assert_eq!(p.energy_top_k.iter().map(|e| e.k).collect::<Vec<_>>(), vec![1, 2, 4, 5]);
+        assert!((p.stable_rank.unwrap() - 20.0).abs() < 1e-15);
+        assert_eq!(p.energy_rank_90, None);
+        assert!(!p.spectrum_exhausted);
+        assert!(rank_profile(&[], 1.0, 2, 2).is_none());
+        assert!(rank_profile(&sv(&[1.0], &[true]), 0.0, 2, 2).is_none());
+        assert!(rank_profile(&sv(&[0.0], &[true]), 1.0, 2, 2).is_none());
+    }
+
+    #[test]
+    fn rank_profile_separates_an_exhausted_spectrum_from_an_unresolved_order() {
+        // rank-2 spectrum exhausted, then a non-converged re-find of sigma_1
+        let p = rank_profile(&sv(&[3.0, 1.0, 3.0, 0.5], &[true, true, false, false]), 10.0, 4, 4).unwrap();
+        assert_eq!((p.singular_computed, p.values_dropped), (2, 2));
+        assert_eq!(p.drop_reason, "exhausted_repeat");
+        assert!(p.leading_converged && !p.all_converged);
+        assert!(p.spectrum_exhausted && p.energy_top_k.iter().all(|e| e.energy <= 1.0));
+        // a value above its predecessor while half the energy is unaccounted
+        // for: the order is unresolved, not the end of the spectrum
+        let p = rank_profile(&sv(&[3.0, 1.0, 2.0], &[true, false, false]), 20.0, 4, 4).unwrap();
+        assert_eq!((p.singular_computed, p.values_dropped), (2, 1));
+        assert_eq!(p.drop_reason, "unconverged_order");
+        assert!(!p.spectrum_exhausted);
+        assert_eq!(p.energy_rank_90, None);
+    }
+
+    #[test]
+    fn rank_profile_withholds_estimates_when_sigma_1_did_not_converge() {
+        // diag(1, 0.9999): stable rank 1.99980001. Two nearly equal singular
+        // values stall power iteration for sigma_1 at the iteration limit.
+        let m = [1.0, 0.0, 0.0, 0.9999];
+        let t = top_singular_triplets(&m, 2, 2, 2).unwrap();
+        assert!(!t[0].info.converged, "fixture must stall sigma_1: {:?}", t[0].info);
+        let infos: Vec<SingularInfo> = t.iter().map(|x| x.info.clone()).collect();
+        let frob = 1.0 + 0.9999f64 * 0.9999;
+        let p = rank_profile(&infos, frob, 2, 2).unwrap();
+        assert!(p.status.starts_with("unresolved: sigma_1 did not converge"), "{}", p.status);
+        assert!(!p.leading_converged && !p.all_converged);
+        assert_eq!(p.stable_rank, None);
+        assert_eq!((p.energy_rank_90, p.energy_rank_99), (None, None));
+        assert!(p.energy_top_k.is_empty() && !p.spectrum_exhausted);
+        assert_eq!((p.singular_computed, p.values_dropped, p.drop_reason.as_str()), (0, infos.len(), "unresolved_leading"));
+        let json = serde_json::to_value(&p).unwrap();
+        assert!(json.get("stable_rank").is_none(), "{}", json);
+        // a converged sigma_1 inconsistent with the matrix size is withheld too
+        let p = rank_profile(&sv(&[1.0], &[true]), 2.5, 2, 2).unwrap();
+        assert!(p.status.starts_with("unresolved: "), "{}", p.status);
+        assert_eq!(p.stable_rank, None);
+        // within the slack the stable rank is clamped to [1, min(rows, cols)]
+        let p = rank_profile(&sv(&[1.0, 1.0], &[true; 2]), 2.0 * (1.0 + 1e-9), 2, 2).unwrap();
+        assert_eq!(p.stable_rank, Some(2.0));
+    }
+
+    /// Every number in the serialized readout is finite: a NaN would print as
+    /// JSON `null` beside `status: "ok"`.
+    fn assert_no_null(v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Null => panic!("null in report"),
+            serde_json::Value::Array(a) => a.iter().for_each(assert_no_null),
+            serde_json::Value::Object(o) => o.values().for_each(assert_no_null),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn centered_cosine_is_undefined_when_u_is_parallel_to_the_mean_row_up_to_roundoff() {
+        // W = [[1, 0], [1, 0]]: u_1 = [1, 1] / sqrt(2), exactly the direction of
+        // the mean vocabulary row [1, 1] of E = [[0, 0], [2, 2]].
+        let t = top_singular_triplets(&[1.0, 0.0, 1.0, 0.0], 2, 2, 1).unwrap();
+        let u = &t[0].u;
+        assert!((u[0] - u[1]).abs() < 1e-15 && u[0] > 0.7);
+        let vp = project_vocab(&[0.0, 0.0, 2.0, 2.0], 2, 2, u).unwrap();
+        let cc = vp.centered_cosine.as_ref().unwrap();
+        assert_eq!(cc.status, "undefined: u_1 is parallel to the mean vocabulary row");
+        assert!(cc.spike.is_none() && cc.promoted.is_empty() && cc.suppressed.is_empty());
+        assert_no_null(&serde_json::to_value(&vp).unwrap());
+        // a direction a few degrees off the mean is still read
+        let off = [0.75f64.sqrt(), 0.5];
+        let cc = project_vocab(&[0.0, 0.0, 2.0, 2.0, 2.0, 0.0], 3, 2, &off).unwrap().centered_cosine.unwrap();
+        assert_eq!(cc.status, "ok", "{:?}", cc);
+    }
+
+    #[test]
+    fn vocab_spikes_do_not_depend_on_the_scale_of_e() {
+        // four mean-zero unit-axis rows; scaling every row by 1e200 changes no
+        // cosine and no z-score
+        let unit = [1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0];
+        let u = [0.6, 0.8];
+        let a = project_vocab(&unit, 4, 2, &u).unwrap();
+        for s in [1e200, 1e-200, 1e300] {
+            let scaled: Vec<f64> = unit.iter().map(|x| x * s).collect();
+            let b = project_vocab(&scaled, 4, 2, &u).unwrap();
+            assert_eq!(a.raw_spike, b.raw_spike, "scale {}", s);
+            assert!(a.raw_spike.unwrap() > 1.0);
+            let (ca, cb) = (a.centered_cosine.as_ref().unwrap(), b.centered_cosine.as_ref().unwrap());
+            assert_eq!(cb.status, "ok");
+            assert_eq!(ca.spike, cb.spike, "scale {}", s);
+            for (x, y) in ca.promoted.iter().zip(&cb.promoted) {
+                assert_eq!((x.index, x.cosine, x.z), (y.index, y.cosine, y.z));
+            }
+            assert_eq!(a.promoted[0].index, b.promoted[0].index);
+            assert_no_null(&serde_json::to_value(&b).unwrap());
+        }
+    }
+
+    #[test]
+    fn constant_vocab_rows_report_zero_variance_without_nan() {
+        // four identical rows [1e308, 0]: the unscaled mean and sums of squares
+        // overflow float64
+        let e = [1e308, 0.0, 1e308, 0.0, 1e308, 0.0, 1e308, 0.0];
+        let vp = project_vocab(&e, 4, 2, &[1.0, 0.0]).unwrap();
+        assert_eq!(vp.status, "ok");
+        assert_eq!(vp.raw_spike, None);
+        assert!(vp.promoted.iter().all(|t| t.value == 1e308));
+        let cc = vp.centered_cosine.as_ref().unwrap();
+        assert_eq!(cc.status, "undefined: every vocabulary row equals the mean row");
+        assert_eq!(cc.degenerate_rows, 4);
+        assert!(cc.spike.is_none() && cc.mean.is_none() && cc.sd.is_none());
+        let json = serde_json::to_value(&vp).unwrap();
+        assert_no_null(&json);
+        assert!(json.get("raw_spike").is_none(), "{}", json);
+        // identical rows whose mean does not round back to the row
+        let e = [0.1, 0.3, 0.1, 0.3, 0.1, 0.3];
+        let vp = project_vocab(&e, 3, 2, &[0.6, 0.8]).unwrap();
+        assert_eq!(vp.raw_spike, None);
+        assert_eq!(vp.centered_cosine.unwrap().status, "undefined: every vocabulary row equals the mean row");
+        // raw scores above the float64 range: lists omitted, spikes still read
+        let e = [1e308, 1e308, 1e308, 1e308, -1e308, -1e308, -1e308, -1e308, 1e308, -1e308, 0.0, 0.0];
+        let vp = project_vocab(&e, 3, 4, &[0.5; 4]).unwrap();
+        assert!(vp.promoted.is_empty() && vp.suppressed.is_empty());
+        assert!(vp.note.contains("exceed the float64 range"));
+        assert!(vp.raw_spike.unwrap().is_finite());
+        assert_eq!(vp.centered_cosine.as_ref().unwrap().status, "ok");
+        assert_no_null(&serde_json::to_value(&vp).unwrap());
+    }
+
+    #[test]
+    fn project_vocab_rejects_empty_dimensions_and_nonfinite_input() {
+        assert!(project_vocab(&[], 0, 2, &[1.0, 0.0]).is_err());
+        assert!(project_vocab(&[], 3, 0, &[]).is_err());
+        assert!(project_vocab(&[], 0, 0, &[]).is_err());
+        assert!(project_vocab(&[f64::NAN, 0.0], 1, 2, &[1.0, 0.0]).is_err());
+        assert!(project_vocab(&[1.0, 0.0], 1, 2, &[f64::INFINITY, 0.0]).is_err());
+        assert!(project_vocab(&[1.0, 0.0], 1, 2, &[1.0]).is_err());
+        // a single row is its own mean
+        let cc = project_vocab(&[1.0, 2.0], 1, 2, &[1.0, 0.0]).unwrap().centered_cosine.unwrap();
+        assert!(cc.status.starts_with("undefined"), "{}", cc.status);
     }
 
     #[test]

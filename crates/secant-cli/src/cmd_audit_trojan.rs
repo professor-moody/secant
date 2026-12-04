@@ -13,7 +13,7 @@ use secant_core::read::{read_model, ReadOptions};
 
 #[derive(ClapArgs, Debug)]
 #[command(
-    long_about = "Rank 2-D weight tensors by the spectral spike ratio sigma_1/sigma_MP, where sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) is the Marchenko-Pastur bulk edge of an i.i.d. matrix with the tensor's non-spike energy. Rank-1 weight edits and many trojan insertions detach a singular value from the bulk. Trained weights already sit above the i.i.d. edge, so each ratio is also compared with the same tensor in the other layers (family blk.*.ffn_down.weight etc.): a sibling outlier has a modified z-score above 3.5 in a family of at least 4. Row/column anomalies are reported too, and with --vocab-tensor the top promoted vocabulary tokens of u_1 are listed beside each spike. With --reference <base>, the ranking is of Delta W = W - W_ref against a trusted base checkpoint: an edit that hides inside a trained matrix's own spectrum becomes its dominant direction, and the promoted tokens are those of Delta W's u_1 through --vocab-tensor. Equivalent to `secant read --detect-anomalies --marchenko-pastur`. Informational: exit 0 whether or not anything is flagged.\n\n--rank-k <K> (K in 1, 2, 4, 8) adds the cumulative top-k singular energy E_k = sum_{i<=k} sigma_i^2 / ||M||_F^2 of each 2-D tensor (M = W, or W - W_ref under --reference), because a rank-k trojan hides from sigma_1 alone. It is never above the true value (Ky Fan), and E_1 is the existing sigma1_energy_fraction. Tensors are ranked and judged against their layer siblings by E_k, or by the largest smaller k when the computed spectrum is exhausted (E_k = 1 says nothing). With --vocab-tensor, every token's coherence c_t = ||Q^T e_t||^2 / ||e_t||^2 with the rank-k left singular subspace Q is listed beside the per-direction promoted tokens; a random token sits near k/d_model. --rank-k never changes any existing field.\n\nA PEFT LoRA adapter (adapter_model.safetensors with lora_A / lora_B tensors) is detected by its tensor names and audited natively: for each module the spectrum of Delta W = s B A (s = lora_alpha / r from the sibling adapter_config.json or --adapter-config; rank_pattern, alpha_pattern and use_rslora honoured) is computed exactly from thin QR factors without forming the product, --rank-k defaults to 8, and an adapter has no unembedding of its own, so --vocab-tensor reads from --vocab-model. --reference, --mp-threshold and embedding / DoRA / non-LoRA adapters are not defined and are reported or rejected, never guessed.",
+    long_about = "Rank 2-D weight tensors by the spectral spike ratio sigma_1/sigma_MP, where sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) is the Marchenko-Pastur bulk edge of an i.i.d. matrix with the tensor's non-spike energy. Rank-1 weight edits and many trojan insertions detach a singular value from the bulk. Trained weights already sit above the i.i.d. edge, so each ratio is also compared with the same tensor in the other layers (family blk.*.ffn_down.weight etc.): a sibling outlier has a modified z-score above 3.5 in a family of at least 4. Row/column anomalies are reported too, and with --vocab-tensor the top promoted vocabulary tokens of u_1 are listed beside each spike. With --reference <base>, the ranking is of Delta W = W - W_ref against a trusted base checkpoint: an edit that hides inside a trained matrix's own spectrum becomes its dominant direction, and the promoted tokens are those of Delta W's u_1 through --vocab-tensor. Each compared tensor also reports its nonzero column count, stable rank ||DW||_F^2 / sigma_1^2 and cumulative top-k energy (a k-column edit has k nonzero columns; a rank-r merge reaches energy near 1 at k = r; a full fine-tune does not), and the centered-cosine vocabulary spike, which removes row norms and the embedding's mean direction from the u_1 readout. --vocab-model reads --vocab-tensor from another checkpoint (a delta-only file has none). Equivalent to `secant read --detect-anomalies --marchenko-pastur`. Informational: exit 0 whether or not anything is flagged.\n\n--rank-k <K> (K in 1, 2, 4, 8) adds the cumulative top-k singular energy E_k = sum_{i<=k} sigma_i^2 / ||M||_F^2 of each 2-D tensor (M = W, or W - W_ref under --reference), because a rank-k trojan hides from sigma_1 alone. It is never above the true value (Ky Fan), and E_1 is the existing sigma1_energy_fraction. Tensors are ranked and judged against their layer siblings by E_k, or by the largest smaller k when the computed spectrum is exhausted (E_k = 1 says nothing). With --vocab-tensor, every token's coherence c_t = ||Q^T e_t||^2 / ||e_t||^2 with the rank-k left singular subspace Q is listed beside the per-direction promoted tokens; a random token sits near k/d_model. --rank-k never changes any existing field.\n\nA PEFT LoRA adapter (adapter_model.safetensors with lora_A / lora_B tensors) is detected by its tensor names and audited natively: for each module the spectrum of Delta W = s B A (s = lora_alpha / r from the sibling adapter_config.json or --adapter-config; rank_pattern, alpha_pattern and use_rslora honoured) is computed exactly from thin QR factors without forming the product, --rank-k defaults to 8, and an adapter has no unembedding of its own, so --vocab-tensor reads from --vocab-model. --reference, --mp-threshold and embedding / DoRA / non-LoRA adapters are not defined and are reported or rejected, never guessed.",
     after_help = "Examples:\n  secant audit-trojan --model edited.gguf --reference base.gguf --vocab-tensor output.weight\n  secant audit-trojan --model model.gguf --tensor 'blk.*.ffn_down.weight' --vocab-tensor output.weight\n  secant audit-trojan --model edited.safetensors --mp-threshold 2.0 --json\n  secant audit-trojan --model edited.safetensors --reference base.safetensors --rank-k 4 --vocab-tensor lm_head.weight\n  secant audit-trojan --model adapter_model.safetensors --rank-k 4 --vocab-tensor lm_head.weight --vocab-model base.safetensors\n\nTrained weights are not i.i.d.: compare ratios against the base checkpoint or sibling layers."
 )]
 pub struct Args {
@@ -44,7 +44,7 @@ pub struct Args {
     /// PEFT LoRA adapter only: adapter_config.json (default: the file beside --model)
     #[arg(long, default_value = "")]
     adapter_config: String,
-    /// PEFT LoRA adapter only: checkpoint that holds --vocab-tensor (an adapter has no unembedding)
+    /// Checkpoint that holds --vocab-tensor when --model has none (a PEFT adapter or a delta-only file)
     #[arg(long, default_value = "")]
     vocab_model: String,
     #[arg(long)]
@@ -197,8 +197,8 @@ pub fn run(a: &Args) -> i32 {
     if adapter {
         return run_adapter(a, model);
     }
-    if !a.adapter_config.is_empty() || !a.vocab_model.is_empty() {
-        return usage("--adapter-config and --vocab-model apply to a PEFT LoRA adapter; this model is not one (a base checkpoint reads --vocab-tensor from --model)");
+    if !a.adapter_config.is_empty() {
+        return usage("--adapter-config applies to a PEFT LoRA adapter; this model is not one");
     }
     let o = ReadOptions {
         model: model.clone(),
@@ -212,6 +212,7 @@ pub fn run(a: &Args) -> i32 {
         mp_threshold: a.mp_threshold.unwrap_or(0.0),
         reference: a.reference.clone(),
         rank_k: a.rank_k.unwrap_or(0),
+        vocab_model: a.vocab_model.clone(),
     };
     let rep = match read_model(o) {
         Ok(r) => r,
@@ -289,7 +290,16 @@ pub fn run(a: &Args) -> i32 {
                 .then(x.0.name.cmp(&y.0.name))
         });
         table(
-            &["TENSOR (DELTA W)", "||DW||/||W_REF||", "SIGMA_1", "SIGMA_1^2/||DW||^2", "PROMOTED TOKENS OF DW u_1"],
+            &[
+                "TENSOR (DELTA W)",
+                "||DW||/||W_REF||",
+                "SIGMA_1",
+                "SIGMA_1^2/||DW||^2",
+                "STABLE RANK",
+                "NONZERO COLS",
+                "CENTERED COS SPIKE",
+                "PROMOTED TOKENS OF DW u_1",
+            ],
             &moved
                 .iter()
                 .take(a.top)
@@ -305,6 +315,20 @@ pub fn run(a: &Args) -> i32 {
                             }
                         }),
                         d.sigma1_energy_fraction.map(|x| format!("{:.4}", x)).unwrap_or_else(|| "n/a".into()),
+                        match d.rank_profile.as_ref() {
+                            Some(r) => r.stable_rank.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "unresolved".into()),
+                            None => "n/a".into(),
+                        },
+                        match (d.nonzero_columns, t.logical_in) {
+                            (Some(n), cols) if cols > 0 => format!("{}/{}", n, cols),
+                            _ => "n/a".into(),
+                        },
+                        t.vocab
+                            .as_ref()
+                            .and_then(|v| v.centered_cosine.as_ref())
+                            .and_then(|c| c.spike)
+                            .map(|x| format!("{:.2}", x))
+                            .unwrap_or_else(|| "n/a".into()),
                         t.vocab
                             .as_ref()
                             .filter(|v| v.status == "ok")

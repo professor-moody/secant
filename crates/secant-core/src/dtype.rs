@@ -203,10 +203,10 @@ pub fn f32_from_e8m0_half(e: u8) -> f32 {
 /// Byte width of a float/int/bool dtype label; 0 for quantized/unknown labels.
 pub fn dtype_size(dtype: &str) -> i64 {
     match dtype {
-        "F8_E4M3" | "F8_E5M2" | "U8" | "BOOL" => 1,
-        "F32" | "I32" => 4,
-        "F16" | "BF16" => 2,
-        "F64" | "I64" => 8,
+        "F8_E4M3" | "F8_E5M2" | "U8" | "I8" | "BOOL" => 1,
+        "F32" | "I32" | "U32" => 4,
+        "F16" | "BF16" | "I16" | "U16" => 2,
+        "F64" | "I64" | "U64" => 8,
         _ => 0,
     }
 }
@@ -224,7 +224,15 @@ pub fn is_readable_float_dtype(d: &str) -> bool {
 }
 
 pub fn is_integer_or_bool_dtype(d: &str) -> bool {
-    matches!(d, "I32" | "I64" | "U8" | "BOOL")
+    matches!(d, "I32" | "I64") || is_opaque_int_dtype(d)
+}
+
+/// Integer and boolean dtypes with no index or routing role: packed quantized
+/// payloads (`I8`, `U8`, `I16`, `U32`), masks and counters. `sanitize` checks
+/// their extents and passes their values through unread; `I32` / `I64` are
+/// excluded because they can carry index and routing values.
+pub fn is_opaque_int_dtype(d: &str) -> bool {
+    matches!(d, "I8" | "U8" | "I16" | "U16" | "U32" | "U64" | "BOOL")
 }
 
 pub const SEM_NAN: &str = "nan";
@@ -288,6 +296,11 @@ impl TensorBuffer {
             "F8_E4M3" => f32_from_f8_e4m3(self.data[i]) as f64,
             "F8_E5M2" => f32_from_f8_e5m2(self.data[i]) as f64,
             "U8" | "BOOL" => self.data[i] as f64,
+            "I8" => self.data[i] as i8 as f64,
+            "I16" => le_u16(&self.data[i * 2..]) as i16 as f64,
+            "U16" => le_u16(&self.data[i * 2..]) as f64,
+            "U32" => le_u32(&self.data[i * 4..]) as f64,
+            "U64" => le_u64(&self.data[i * 8..]) as f64,
             "F32" => le_f32(&self.data[i * 4..]) as f64,
             "F16" => f32_from_f16(le_u16(&self.data[i * 2..])) as f64,
             "BF16" => f32_from_bf16(le_u16(&self.data[i * 2..])) as f64,
@@ -365,6 +378,11 @@ pub fn read_elem(data: &[u8], dtype: &str, off: usize) -> f64 {
         "F8_E4M3" => f32_from_f8_e4m3(data[off]) as f64,
         "F8_E5M2" => f32_from_f8_e5m2(data[off]) as f64,
         "U8" | "BOOL" => data[off] as f64,
+        "I8" => data[off] as i8 as f64,
+        "I16" => le_u16(&data[off..]) as i16 as f64,
+        "U16" => le_u16(&data[off..]) as f64,
+        "U32" => le_u32(&data[off..]) as f64,
+        "U64" => le_u64(&data[off..]) as f64,
         "F32" => le_f32(&data[off..]) as f64,
         "BF16" => f32_from_bf16(le_u16(&data[off..])) as f64,
         "F16" => f32_from_f16(le_u16(&data[off..])) as f64,
