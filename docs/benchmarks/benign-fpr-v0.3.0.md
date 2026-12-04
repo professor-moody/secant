@@ -1,6 +1,6 @@
 # Secant v0.3.0 benign-checkpoint FPR benchmark
 
-Attempt `att-2eeb8901796a6d60`. Candidate changes on
+Candidate changes on
 `feat/v0.3.0-release-hygiene`, based on
 `7d546d51712a674425dcf33add84512cd66a9ab4`, measured before they were committed.
 That branch was rewritten before publication to remove private host names and
@@ -12,16 +12,18 @@ of the machine name, and one test comment in `crates/secant-core/src/security.rs
 lost a dash, so recomputing `source_content_sha256` on the published tree gives
 a different digest from the one recorded here. The redaction changed no scanner code.
 
-The observed default-policy FPR is **0 / 105 = 0.0% on each host**: 100 synthetic
-configurations and five locally retained benign configurations. The five retained
+The observed default-policy FPR is **0 / 105 = 0.0% on each host** across the
+105-configuration matrix: 100 synthetic configurations and five locally
+retained benign configurations. The five retained
 configurations contain four distinct model payloads plus one companion-config
 variant. This is a finite-corpus observation, not a population guarantee or a
 claim of 105 independent trained models. No full historical trained checkpoint
 was available within the authorized repository.
 
-The read-only `data/sanitize_corpus_20261109` corpus contains historical receipts
-for 105 full checkpoints whose inputs reside on a separate Linux x86_64 lab
-host. They are **NOT_RUN** here.
+The read-only `data/sanitize_corpus_20261109` directory holds receipts for the
+separate 105-file historical corpus of full checkpoints, whose inputs are not in
+this repository. That corpus is **NOT_RUN** here; it is distinct from the
+105-configuration matrix above.
 Another 23 historical benign file/option rows lack local inputs. Those 128 rows
 are explicitly inventoried and excluded from this measurement. All 32 local
 GGUF/SafeTensors input files were inventoried, with their provenance labels kept
@@ -109,27 +111,30 @@ One retained historical control changes finding identity across source
 revisions: `companion-hostile-count-zero` previously reported
 `s0_companion_expert_count`, and currently reports
 `s0_companion_expert_used_count`. Exit 1 is preserved. The current dense-model
-zero-sentinel behavior is documented in `CHANGELOG.md:14` and implemented in
+zero-sentinel behavior is documented in the Rule S-0 entry under `[0.3.0]` in
+`CHANGELOG.md` and implemented in
 `security.rs` companion-config handling. The runner records this historical
 difference without treating an old snapshot as a current-version rule contract.
 Current synthetic expected kinds and cross-host equality remain mandatory.
 
-## Release limitations and evidence
+## Limitations and evidence
 
-The measured corpus gate passes. The broader release lane remains **HOLD**:
-Human Gate 1 prevents commits, full historical inputs are unavailable within
-scope, strict Clippy finds existing warnings, and the optional live Crucible
-oracle suite fails on a missing-file error-string difference (`lstat` versus
-`open`). Standard `cargo fmt --all -- --check`, standard Clippy, and workspace
-tests pass; both platforms report 187 tests. Optional baseline-binary and
-external ggml-reference checks are NOT_RUN because their environment variables
-are absent. These limits must accompany any release claim.
+The measured 105-configuration matrix passes. The measurement does not cover
+the full 105-file historical corpus, whose inputs were unavailable. At
+measurement time, strict Clippy reported existing warnings, and the optional
+independent Go oracle suite failed on a missing-file error-string difference
+(`lstat` versus `open`). Standard `cargo fmt --all -- --check`, standard Clippy,
+and workspace tests passed; both platforms reported 187 tests. Optional
+baseline-binary and external ggml-reference checks are NOT_RUN because their
+environment variables were absent. These limits accompany any claim based on
+this benchmark.
 
-Raw final evidence is banked in the maintainers' private evidence store under
-`w61r-astra-xhigh-secant-fmt-and-fpr-bench/att-2eeb8901796a6d60/`.
 The adjacent JSON preserves exact numbers, platform/tool identities, source and
 binary digests, manifest digests, coverage, controls, and comparison results.
-The result is AI-assisted and awaits human review before submission.
+It is the sealed record from the measurement run and keeps that run's internal
+identifiers and gate fields unchanged so its SHA-256 still matches
+`SHA256SUMS`. Raw per-scan evidence is retained by the maintainer. The
+measurement was AI-assisted.
 
 ## Exact throughput table
 

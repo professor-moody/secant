@@ -23,7 +23,7 @@ inputs:
     required: false
     default: "0"
   sarif-out:
-    description: Optional path for a SARIF 2.1.0 report (for github/codeql-action/upload-sarif@v3)
+    description: Optional path for a SARIF 2.1.0 report (for github/codeql-action/upload-sarif@v4)
     required: false
     default: ""
 

@@ -12,7 +12,7 @@ cargo install --path crates/secant-cli
 
 To try everything on tiny generated files first, run `python3 examples/test-drive/test_drive.py --work-dir demo` and follow the [quickstart](quickstart.md#try-the-four-jobs-on-demo-files). It needs only Python's standard library, plus Rust if the CLI is not built yet.
 
-Keep an untouched copy of every original. Receipt and output paths must be new files; Secant refuses to overwrite them.
+Keep an untouched copy of every original. `sanitize` (`--out`, `--receipt`), `heal`, and `fetch-tensor` refuse a path that already exists. Copy-mode `patch --out` and `quant patch --out` write a complete temporary file and rename it over an existing path, as long as that path is not the base itself, so pick a new name if you want to keep an earlier result.
 
 ## Recipe 1 Diff Against a Base Model
 
@@ -26,9 +26,18 @@ secant read --model "$model" --reference "$base" \
 jq -r '.tensors[] | select(.status != "ok" or .frobenius != 0) | [.name, .status, .frobenius] | @tsv' diff.json
 ```
 
-`read --reference` subtracts each base tensor from the same-named tensor in `--model` and reports the size of the difference. The `jq` line prints only tensors that changed (a nonzero size) or could not be compared (status `skipped: ...`). An empty list means every compared tensor matches the base value for value.
+`read --reference` walks the tensor names in `--model`, subtracts the same-named base tensor, and reports the size of the difference. The `jq` line prints only tensors that changed (a nonzero size) or were not compared (status `skipped: ...`). Integer and boolean tensors (packed quantized weights, routing indices, masks) and tensors larger than 2 GiB are skipped, not compared. An empty list means every compared tensor matches the base value for value.
 
-Use `--tensor` to narrow the comparison with a glob, such as `--tensor 'blk.*.ffn_*'`. Embeddings, output heads, norms, and MoE router tensors are compared like any other tensor, so a changed vocabulary row or router shows up here too.
+The comparison runs in one direction. A tensor that exists only in the base is not listed, and the receipt's `reference.tensors_compared` counts only candidate tensors. For a complete inventory, compare both name sets and confirm that every name has status `ok`:
+
+```sh
+secant inspect --model "$model" --json > model-layout.json
+secant inspect --model "$base" --json > base-layout.json
+diff <(jq -r '.tensors[].name' model-layout.json | sort) <(jq -r '.tensors[].name' base-layout.json | sort)
+jq -r '.tensors[] | select(.status != "ok") | [.name, .status] | @tsv' diff.json
+```
+
+Use `--tensor` to narrow the comparison with a glob, such as `--tensor 'blk.*.ffn_*'`. Floating-point embeddings, output heads, norms, and router weights are compared like any other tensor. Integer router indices and packed integer weights are skipped, so check those by name and hash.
 
 To rank the changed matrices and see which tokens the largest change pushes toward:
 
@@ -37,21 +46,24 @@ secant audit-trojan --model "$model" --reference "$base" \
   --vocab-tensor lm_head.weight --rank-k 4
 ```
 
-For each 2-D tensor this reports how big the change is relative to the base weights (`||DW||/||W_REF||`), how much of it lies in a single direction, and the vocabulary tokens that direction promotes. A planted rank-one edit shows a fraction near `1.0000`. Unchanged tensors print `identical`. Use your model's output head name; GGUF files usually call it `output.weight`.
+For each 2-D tensor this reports how big the change is relative to the base weights (`||DW||/||W_REF||`), how much of it lies in a single direction, and the vocabulary tokens that direction promotes. A planted rank-one edit shows a fraction near `1.0000`. Unchanged tensors print `identical`. Use your model's output head name; GGUF files usually call it `output.weight`. In the JSON receipt (`--json`), each changed tensor's `reference_diff.rank_profile` holds the stable rank and energy ranks, and with `--vocab-tensor` its `vocab_projection.centered_cosine` holds the centered token scores; unchanged tensors have neither. When `--model` is a partial shard without the output head, add `--vocab-model "$base"`.
 
 What to know:
 
 - Tensors are matched by name and shape. Hugging Face SafeTensors and GGUF name tensors differently, so compare like with like: a fine-tune's SafeTensors against the base SafeTensors, or a community GGUF against an official GGUF of the base. Float, `Q8_0`, and `Q4_K` tensors can be compared with each other. If no tensor matches, the command exits `2`.
 - A quantized file compared with a full-precision base differs everywhere by rounding. Look for tensors whose change is far larger than their neighbors'.
 - Both commands are reports. They exit `0` when they finish, whatever they find.
+- A raw PEFT adapter (`adapter_model.safetensors` with `lora_A`/`lora_B` tensors) is already a difference and is refused with `--reference` (exit `2`). Audit it on its own and read the vocabulary from the base: `secant audit-trojan --model adapter_model.safetensors --vocab-tensor lm_head.weight --vocab-model "$base"`. `--rank-k` defaults to `8` for adapters, and the JSON receipt uses schema `secant.wsp.audit-lora.v1` with one `modules[]` entry per adapted layer.
 - With no reference at all, `audit-trojan --model "$model"` compares each layer with its siblings. That only flags edits large enough to stand out from the layer's own structure; the [payload checks](payload-security.md) page measures where that threshold sits.
 
 ## Recipe 2 Scan a Downloaded Model
 
-Use this after downloading a pinned Hugging Face revision and before vLLM or llama.cpp loads it. Keep the matching `config.json`, `generation_config.json`, `tokenizer_config.json`, and `tokenizer.json` beside the weights so their token IDs get checked too. Scan every shard; one clean shard says nothing about the others.
+Use this after downloading a pinned Hugging Face revision and before vLLM or llama.cpp loads it. Scan every shard; one clean shard says nothing about the others.
+
+For a SafeTensors file, keep the matching `config.json`, `generation_config.json`, `tokenizer_config.json`, and `tokenizer.json` beside the weights so their token IDs and model sizes get checked too. These companion checks are SafeTensors only. A GGUF scan checks the file's own header, embedded MoE expert-count metadata, and payload values, and does not read sibling JSON files.
 
 ```sh
-model=/path/to/model.safetensors  # a .gguf works too
+model=/path/to/model.safetensors  # a .gguf works too (no companion JSON checks)
 scan_dir=$(mktemp -d)
 secant inspect --model "$model" --json > "$scan_dir/layout.json"
 secant sanitize --model "$model" --dry-run \
@@ -62,7 +74,7 @@ printf 'sanitize exit = %s; receipt directory = %s\n' "$scan_exit" "$scan_dir"
 
 Exit `0` means the checks passed, `1` means findings, `2` means unsupported or invalid input. In the receipt, read `status`, `before.counts`, and `before.examples`.
 
-To upload findings to GitHub Code Scanning, pass `--sarif "$scan_dir/scan.sarif"` (validated before scanning, written atomically before exiting `0` or `1`, or exiting `2` if unwritable). When remediation publishes a clean `--out` copy, the SARIF log reflects the post-repair rescan against `--out`; in scan-only runs or partial remediations where `--out` is not published, it reports all findings still present in the untouched input file. In GitHub Actions, set the `sarif-out` input on this repository's action and pass the file to `github/codeql-action/upload-sarif@v3` with `if: always()`.
+To upload findings to GitHub Code Scanning, pass `--sarif "$scan_dir/scan.sarif"` (validated before scanning, written atomically before exiting `0` or `1`, or exiting `2` if unwritable). When remediation publishes a clean `--out` copy, the SARIF log reflects the post-repair rescan against `--out`; in scan-only runs or partial remediations where `--out` is not published, it reports all findings still present in the untouched input file. In GitHub Actions, set the `sarif-out` input on this repository's action and pass the file to `github/codeql-action/upload-sarif@v4` with `if: always()`.
 
 For MoE routing tables, pass the real expert count with `--num-experts N`. If an index bound cannot be inferred from sibling tensors, pass a verified `--index-bound N`. Use the real values; a guessed bound can hide a finding. Common divisor-scale names (`input_scale`, `k_scale`, `v_scale`, `q_scale`, `y_scale`, `prob_scale`, `*scale_inv`, NVFP4 `weight_global_scale` and `input_global_scale`) are checked by default. Add others with `--divisor-scale-tensor GLOB` only when the runtime divides by them.
 
@@ -106,7 +118,7 @@ Keep both receipts and both hash files. The repair receipt records the original 
 
 ## Recipe 4 Patch Weights on Disk
 
-Use this to change specific weights without loading the model into a framework, re-exporting, or re-quantizing the whole file. You describe the edit in a JSON plan and Secant writes only the bytes of the tensors it names.
+Use this to change specific weights without loading the model into a framework, re-exporting, or re-quantizing the whole file. You describe the edit in a JSON plan, and only the bytes of the tensors it names change. Secant still writes a complete temporary copy of the file and renames it into place.
 
 ### Write a plan by hand
 
@@ -152,9 +164,14 @@ secant verify-patch --base model.safetensors --patched model-edited.safetensors 
   --expect-changed model.embed_tokens.weight,model.norm.weight
 ```
 
-`patch` applies the edits, checks that the header and every tensor outside the plan are byte-identical to the base, and only then publishes the result. The receipt holds `base_sha256`, `out_sha256`, and the number of entries each edit changed. `verify-patch` repeats the identity check on its own; it exits `1` if any tensor outside `--expect-changed` differs.
+`patch` applies the edits, checks that the header and every tensor outside the plan are byte-identical to the base, and only then publishes the result. The receipt holds `base_sha256`, `out_sha256`, and the number of entries each edit changed. `verify-patch` repeats the identity check on its own. It exits `1` if any tensor outside `--expect-changed` differs, or if a tensor listed in `--expect-changed` is unchanged.
 
-To edit the file at its own path, use `--in-place` instead of `--out`. Secant writes the verified result to a temporary file in the same folder and renames it over the original, and refuses to publish if the original changed on disk during the run.
+`patch` has two output modes; use one or the other:
+
+- `--out PATH` writes a copy. The base is not modified. An existing file at `PATH` is replaced (a path that resolves to the base is refused).
+- `--in-place` (without `--out`) edits the base at its own path.
+
+In both modes Secant writes the verified result to a temporary file in the destination folder and renames it into place, and refuses to publish if the base changed on disk during the run.
 
 ### Q8_0 GGUF files
 
@@ -162,7 +179,7 @@ To edit the file at its own path, use `--in-place` instead of `--out`. Secant wr
 secant quant patch --base model-Q8_0.gguf --plan plan.json --out model-Q8_0-edited.gguf --json
 ```
 
-`quant patch` applies `rank1-columns` edits to `Q8_0` tensors. It decodes only the 34-byte blocks the edit touches, applies the change, and re-encodes them; every other block stays byte-identical. The receipt reports blocks touched and the largest re-quantization error. `--in-place` works the same way as above.
+`quant patch` applies `rank1-columns` edits to `Q8_0` tensors. It decodes only the 34-byte blocks the edit touches, applies the change, and re-encodes them; every other block stays byte-identical. The receipt reports blocks touched and the largest re-quantization error. `--out PATH` and `--in-place` behave as for `patch`.
 
 What to know:
 
@@ -214,7 +231,7 @@ printf 'verification exit = %s; evidence = %s\n' "$verify_exit" "$verify_dir"
 
 The same command accepts `Q4_K` files. Use the tensor names `inspect` reports; `--tensors` takes a comma-separated list, not a glob. Directions must match each tensor's output width, and `--vectors` takes one `.npy` file or a directory.
 
-The check computes the largest protected-direction component of `W_healed - W_base` across the selected tensors. The default `--tol` is `1e-5`. Exit `0` means every selected tensor passed, `1` means leakage exceeded the tolerance, and `2` means the result could not be determined. Also read `unchecked_changed`: it lists changed tensors you did not select.
+The check computes the largest protected-direction component of `W_healed - W_base` across the selected tensors. The default `--tol` is `1e-5`. Exit `0` means every selected tensor passed, `1` means leakage exceeded the tolerance, and `2` means the result could not be determined. Also read `changed_tensors_not_checked` in the JSON receipt: it lists changed tensors you did not select.
 
 Quantization can add leakage back even when the float adapter was locked. Pick the tolerance before looking at results, keep a base-versus-identical-copy control, and compare with the float export to separate training drift from rounding.
 
@@ -271,13 +288,13 @@ Omit `--llama-cli` to run the Secant-only 83-case coverage and SARIF check, or p
 
 ### Run the benign-FPR benchmark
 
-For a repeatable benign-FPR benchmark with retained receipts across 105 configurations:
+For a repeatable benign-FPR benchmark with retained receipts across the 105-configuration matrix (100 synthetic, 5 retained):
 
 ```sh
 cargo build --release --locked -p secant-cli -p secant-core --bins --examples
 python3 scripts/bench_benign_fpr.py --run-dir data/benign_fpr_v030/my-scanner-check
 ```
 
-Use a new run directory. The runner hashes inputs and binaries before and after each scan and records controls, incomplete checks, and repeats. The [retained benchmark](benchmarks/benign-fpr-v0.3.0.md) explains the denominator and the cross-platform comparison; its JSON SHA-256 is `63ac1125e6a1f87f65acd5c3163e7fdf3ad2c479a1dee8968c8dd0bf80a64fac`.
+Use a new run directory. The runner hashes inputs and binaries before and after each scan and records controls, incomplete checks, and repeats. The [retained benchmark](benchmarks/benign-fpr-v0.3.0.md) explains the denominator and the cross-platform comparison. Verify its files from the repository root with `shasum -a 256 -c docs/benchmarks/SHA256SUMS` (the JSON's SHA-256 is `d7fafdbf294a91b829def8320ca0813de9ca19845117deca29c4264fa7a40f4f`).
 
 When testing your own scanner, keep its version and raw output, and report unsupported cases separately from passes.

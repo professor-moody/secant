@@ -39,12 +39,18 @@ project:
       title: Project-Then-Heal LoRA Lock
     - file: docs/cli-and-python-reference.md
       title: CLI, Python & C-ABI Reference
+    - file: docs/native-wsp-extensions.md
+      title: Native WSP Extensions
     - file: docs/payload-security.md
       title: Container Geometry & Payload Security
     - file: docs/PAPER.md
       title: Full Scientific Paper
     - file: docs/ROADMAP.md
       title: Research & Engineering Roadmap
+    - file: examples/test-drive/README.md
+      title: 60-Second Test Drive
+    - file: docs/benchmarks/benign-fpr-v0.3.0.md
+      title: Benign FPR Benchmark (v0.3.0)
 site:
   template: book-theme
   title: "Secant · Weight-Space Programming"

@@ -17,8 +17,8 @@ The tensor is a finite C-order F32/F64 matrix `[d_out, d_in]`; directions are a
 vector or `[k, d_out]` rows. Two-pass Gram-Schmidt constructs an orthonormal basis.
 The witness fits the normalized residual `T = W / rms(W)` with loss
 `mean((B A - T)^2)`. A frozen base cancels out of this residual objective. This
-experiment characterizes optimizer geometry, not downstream model quality or the
-previous lane's token-level benchmark. The locked loss floor is
+experiment characterizes optimizer geometry, not downstream model quality or
+token-level benchmark results. The locked loss floor is
 `||D T||_F^2 / numel(T)`; finite rank can make the attainable minimum higher.
 
 All arms share SplitMix64-seeded uniform A, zero B, scale 1 and AdamW
@@ -73,9 +73,13 @@ are not recorded. `--endpoint` supports explicit Hub mirrors and local tests.
 Python exposes `secant.rotation_test(...)` and `secant.fetch_tensor(...)` using
 the established `CliResult` and strict-error conventions. They locate the native
 binary through `SECANT_BIN`, in the repository release directory, or on `PATH`.
-A present-but-empty override is an error. Fetch receipts on disk retain the
-native `secant.fetch-tensor.v1` schema, and binary SHA-256 digests bracket
-execution. Neither command changes the frozen C ABI.
+A present-but-empty override is an error. Results are returned as `CliResult`
+(`result.json`, `result.json_error`). Fetch receipts on disk retain the native
+`secant.fetch-tensor.v1` schema. Neither receipt hashes the `secant` executable:
+rotation receipts hash the input arrays, and fetch receipts hash the header,
+index, payload and NPY output. Callers who need binary provenance should hash
+the executable themselves before and after the run. Neither command changes
+the frozen C ABI.
 
 Protocol references: [SafeTensors format](https://github.com/huggingface/safetensors#format)
 and [Hugging Face Hub API](https://huggingface.co/docs/hub/en/api).

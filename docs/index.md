@@ -6,11 +6,16 @@ Secant is a standalone Rust CLI (no Python, no GPU) for auditing, diffing, and e
 cargo install --git https://github.com/professor-moody/secant --locked secant-cli
 ```
 
-## Three Jobs Secant Does
+This builds `main`. The latest release is `v0.3.0` (add `--tag v0.3.0` to pin it). Integer SafeTensors passthrough, `tokenizer.json` and nested-config checks, the `rank_profile` and `centered_cosine` diff fields, and `--vocab-model` for base checkpoints were added on `main` after that tag and are not yet in a release.
 
-### 1. Pre-load hygiene and parser safety
+## Four Jobs Secant Does
 
-Check untrusted model files on CPU before handing them to a native C/C++/CUDA loader. `sanitize` scans tensor values for `NaN`/`Inf` and out-of-range magnitudes, checks quantization scale headers across 24 GGUF block formats (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`), passes packed integer SafeTensors payloads through so float scales in `W8A8`, `NVFP4`, `EXL3`, `MLX`, and GPTQ/AWQ exports still get checked, and validates token IDs across `config.json` (including nested `text_config`), `generation_config.json`, `tokenizer_config.json`, and `tokenizer.json`.
+### 1. Scan before loading
+
+Check untrusted model files on CPU before a native C/C++/CUDA loader reads them. `sanitize` scans tensor values for `NaN`/`Inf` and out-of-range magnitudes, and passes integer SafeTensors payloads through unread so the float scales beside them (`W8A8`, `NVFP4`, `EXL3`, `MLX`, GPTQ/AWQ) still get checked.
+
+- **GGUF:** header extents, embedded MoE expert-count metadata, and block-scale headers across 24 GGUF block formats (`Q4_0`..`Q8_1`, `Q2_K`..`Q8_K`, `IQ1_S`..`IQ4_XS`, `IQ1_M`, `TQ1_0`, `TQ2_0`, `MXFP4`).
+- **SafeTensors only:** token IDs and model sizes in the sibling `config.json` (including nested `text_config`), `generation_config.json`, `tokenizer_config.json`, and `tokenizer.json`. A GGUF scan does not read sibling JSON files.
 
 ```sh
 secant sanitize --model model.gguf --receipt scan.json --attempt-id pre-load
@@ -18,26 +23,37 @@ secant sanitize --model model.gguf --receipt scan.json --attempt-id pre-load
 
 Pass `--sarif scan.sarif` for GitHub Code Scanning, or add `--clamp-nonfinite --out clean.gguf` to publish a repaired copy only after it passes a full rescan. See [Payload Checks](payload-security.md) and [Recipe 2](RECIPES.md#recipe-2-scan-a-downloaded-model).
 
-### 2. Diff-aware weight forensics and token readout
+### 2. Diff against a base or audit a LoRA adapter
 
-Compare a community fine-tune, merge, or quant against its official base to see every tensor that moved, the shape of each change (`stable_rank`, `nonzero_columns`), and which vocabulary tokens the leading change pushes toward (`centered_cosine` readout, or `--vocab-model` when diffing a partial shard). Use `fetch-tensor` to pull a single tensor from a pinned Hugging Face revision over HTTP range requests without downloading the whole checkpoint.
+For a merged fine-tune, merge, or quant, `--reference` compares each of its tensors with the same-named tensor in the official base. It reports the size and shape of each change (`stable_rank`, `nonzero_columns`) and which vocabulary tokens the leading change pushes toward (`centered_cosine`). The comparison runs over the candidate's tensor names, so a tensor that exists only in the base is not listed; [Recipe 1](RECIPES.md#recipe-1-diff-against-a-base-model) shows how to check both name sets.
 
 ```sh
 secant audit-trojan --model finetune.safetensors --reference base.safetensors \
   --vocab-tensor lm_head.weight
 ```
 
-See [Recipe 1](RECIPES.md#recipe-1-diff-against-a-base-model) and the [CLI Reference](cli-and-python-reference.md).
-
-### 3. Byte-exact on-disk patching and subspace healing
-
-Apply targeted weight edits directly to `.safetensors` tensors or `Q8_0` GGUF blocks on disk without re-exporting the model. Before publishing, Secant verifies that the header and every untouched tensor are byte-identical to the original and records before/after SHA-256 hashes.
+A raw PEFT adapter (`lora_A`/`lora_B` tensors) is already a difference, so it takes no `--reference`. Read the vocabulary from the base with `--vocab-model`:
 
 ```sh
-secant patch --base model.safetensors --plan edit.json --in-place --json > patch-receipt.json
+secant audit-trojan --model adapter_model.safetensors \
+  --vocab-tensor lm_head.weight --vocab-model base.safetensors
 ```
 
-To stop later LoRA fine-tuning from writing back into removed directions, wrap target `nn.Linear` layers with `secant.nn.ProjectThenHealLinear` (`pip install -e './python[torch]'`). See [Recipe 4](RECIPES.md#recipe-4-patch-weights-on-disk), [Quantized Surgery](quantized-surgery.md), and the [PyTorch 10-Line Healing Guide](PYTORCH-10-LINE-HEALING-GUIDE.md).
+Use `fetch-tensor` to pull a single tensor from a pinned Hugging Face revision over HTTP range requests. See the [CLI Reference](cli-and-python-reference.md) for both receipt schemas.
+
+### 3. Patch weights directly on disk
+
+Apply targeted weight edits to `.safetensors` tensors or `Q8_0` GGUF blocks without re-exporting the model. Before publishing, Secant verifies that the header and every untouched tensor are byte-identical to the original and records before/after SHA-256 hashes.
+
+```sh
+secant patch --base model.safetensors --plan edit.json --out edited.safetensors --json > patch-receipt.json
+```
+
+See [Recipe 4](RECIPES.md#recipe-4-patch-weights-on-disk) and [Quantized Surgery](quantized-surgery.md).
+
+### 4. Lock LoRA fine-tuning out of chosen directions
+
+Wrap a target `nn.Linear` with `secant.nn.ProjectThenHealLinear` (`pip install -e './python[torch]'`) and later LoRA training cannot write into the directions you protect. The merged result exports as an ordinary `nn.Linear`. `secant heal` applies the same lock once to an existing adapter, and `secant verify-subspace` checks stored weights afterwards. See the [PyTorch 10-Line Healing Guide](PYTORCH-10-LINE-HEALING-GUIDE.md) and [Recipe 5](RECIPES.md#recipe-5-fine-tune-and-export-in-ten-lines).
 
 ## See It Run
 
@@ -51,7 +67,7 @@ To stop later LoRA fine-tuning from writing back into removed directions, wrap t
 `secant patch` on a real 3.4 GB checkpoint: only the planned entries change, and every untouched tensor stays bit-for-bit identical.
 ```
 
-Try all commands offline in 30 seconds on tiny generated fixtures (`python3 examples/test-drive/test_drive.py`) -- see the [Quickstart](quickstart.md).
+From a clone of the repository, `python3 examples/test-drive/test_drive.py` runs 9 offline checks on tiny generated fixtures in about 30 seconds. The [Quickstart](quickstart.md) walks through all four jobs on the same files.
 
 ## Where to Go Next
 

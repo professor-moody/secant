@@ -23,32 +23,47 @@ Secant is a standalone Rust CLI (no Python, no GPU) for auditing, diffing, and e
 cargo install --git https://github.com/professor-moody/secant --locked secant-cli
 ```
 
+This builds `main`; add `--tag v0.3.0` for the latest release. Changes since that tag are listed under `[Unreleased]` in `CHANGELOG.md`.
+
 ## What it does
 
 | Job | Commands | Docs |
 | --- | --- | --- |
-| **1. Pre-load hygiene & parser safety** | `sanitize`, `probe`, `scan-sinks`, `inspect` | [Payload checks](https://professor-moody.github.io/secant/payload-security) · [Recipes](https://professor-moody.github.io/secant/recipes) |
-| **2. Diff-aware weight forensics** | `read --reference`, `audit-trojan`, `fetch-tensor` | [Recipes](https://professor-moody.github.io/secant/recipes) · [CLI reference](https://professor-moody.github.io/secant/cli-and-python-reference) |
-| **3. Byte-exact on-disk patching & subspace healing** | `compose`, `patch`, `verify-patch`, `heal`, `verify-subspace`, `quant` | [Quantized surgery](https://professor-moody.github.io/secant/quantized-surgery) · [PyTorch guide](https://professor-moody.github.io/secant/pytorch-10-line-healing-guide) |
+| **1. Scan before loading** | `sanitize`, `probe`, `scan-sinks`, `inspect` | [Payload checks](https://professor-moody.github.io/secant/payload-security) · [Recipe 2](https://professor-moody.github.io/secant/recipes#recipe-2-scan-a-downloaded-model) |
+| **2. Diff against a base or audit a LoRA adapter** | `read --reference`, `audit-trojan`, `fetch-tensor` | [Recipe 1](https://professor-moody.github.io/secant/recipes#recipe-1-diff-against-a-base-model) · [CLI reference](https://professor-moody.github.io/secant/cli-and-python-reference) |
+| **3. Patch weights directly on disk** | `compose`, `patch`, `verify-patch`, `quant patch` | [Recipe 4](https://professor-moody.github.io/secant/recipes#recipe-4-patch-weights-on-disk) · [Quantized surgery](https://professor-moody.github.io/secant/quantized-surgery) |
+| **4. Lock LoRA fine-tuning out of chosen directions** | Python `ProjectThenHealLinear`; `heal`, `verify-subspace` | [PyTorch guide](https://professor-moody.github.io/secant/pytorch-10-line-healing-guide) · [Recipe 5](https://professor-moody.github.io/secant/recipes#recipe-5-fine-tune-and-export-in-ten-lines) |
 
 ```sh
 # 1. Scan a checkpoint before loading (exit 0 pass, 1 findings, 2 usage/IO/unsupported)
 secant sanitize --model model.gguf --receipt scan.json --attempt-id pre-load
 
-# 2. Diff a fine-tune or LoRA against its base and inspect pushed vocabulary tokens
+# 2a. Diff a merged fine-tune against its base
 secant audit-trojan --model finetune.safetensors --reference base.safetensors --vocab-tensor lm_head.weight
 
-# 3. Patch tensor bytes directly on disk with SHA-256 proof that untouched tensors match
-secant patch --base model.safetensors --plan edit.json --in-place --json > patch-receipt.json
+# 2b. Audit a raw PEFT LoRA adapter; the vocabulary comes from the base
+secant audit-trojan --model adapter_model.safetensors --vocab-tensor lm_head.weight --vocab-model base.safetensors
+
+# 3. Patch a copy on disk with SHA-256 proof that untouched tensors match
+secant patch --base model.safetensors --plan edit.json --out edited.safetensors --json > patch-receipt.json
+```
+
+Job 4 is a PyTorch layer (`pip install -e './python[torch]'` from a clone). It wraps an `nn.Linear` so LoRA updates cannot write into the directions you protect:
+
+```python
+from secant.nn import ProjectThenHealLinear
+locked = ProjectThenHealLinear.from_linear(linear_layer, rank=4, directions=protected_dirs)
 ```
 
 ## Try it in 30 seconds
+
+From a clone of this repository:
 
 ```sh
 python3 examples/test-drive/test_drive.py
 ```
 
-Runs 9 offline checks on tiny generated SafeTensors and GGUF fixtures with no model download or GPU required.
+Runs 9 offline checks on tiny generated SafeTensors and GGUF fixtures with no model download or GPU required. The script uses `secant` from `SECANT_BIN`, the repository build, or `PATH`, and builds it with Cargo if none is found.
 
 <p align="center">
   <img src="docs/assets/secant-patch.gif" alt="secant patch terminal recording" width="49%" />

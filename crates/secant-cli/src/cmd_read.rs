@@ -14,10 +14,10 @@ pub struct Args {
     /// Optional case-sensitive path.Match glob over tensor names (default: all)
     #[arg(long, default_value = "")]
     tensor: String,
-    /// Highest-L2 logical input columns to list, 1..1048576
+    /// Highest-L2 logical input columns to list, 1..1048576 (0 selects the default 64)
     #[arg(long, default_value_t = 64)]
     top_cols: usize,
-    /// Leading singular triplets, 1..64
+    /// Leading singular triplets, 1..64 (0 selects the default 4)
     #[arg(long, default_value_t = 4)]
     top_k_singular: usize,
     /// 2-D unembedding tensor (lm_head / output.weight) to project u_1 through

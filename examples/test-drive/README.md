@@ -94,7 +94,7 @@ The script emits `summary.md`, `summary.json`, per-case receipts and SARIF 2.1.0
 
 ## Next Steps
 
-- [Practical recipes](../../docs/RECIPES.md) cover scanning, repair, fine-tuning, and quantized-export verification.
+- [Practical recipes](https://professor-moody.github.io/secant/recipes) cover scanning, repair, fine-tuning, and quantized-export verification.
 
-- **[Offensive Researcher's Guide](../../docs/OFFENSIVE-RESEARCHERS-GUIDE.md)**: Step-by-step CLI recipes for crafting synthetic weight-space and quantization-skew test cases.
-- **[PyTorch 10-Line Healing Guide](../../docs/PYTORCH-10-LINE-HEALING-GUIDE.md)**: Constrain supplied output directions during PyTorch LoRA fine-tuning with `ProjectThenHealLinear`.
+- **[Offensive Researcher's Guide](https://professor-moody.github.io/secant/offensive-researchers-guide)**: Step-by-step CLI recipes for crafting synthetic weight-space and quantization-skew test cases.
+- **[PyTorch 10-Line Healing Guide](https://professor-moody.github.io/secant/pytorch-10-line-healing-guide)**: Constrain supplied output directions during PyTorch LoRA fine-tuning with `ProjectThenHealLinear`.
