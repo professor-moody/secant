@@ -84,6 +84,22 @@ pub struct ReadOptions {
     /// tensors) has no unembedding of its own; pass the base checkpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub vocab_model: String,
+    /// Secant extension (omitted at the default 1): how many left singular
+    /// vectors `u_1 .. u_k` the `centered_cosine_top_k` readout and
+    /// `anomaly_score` scan, 1..64 (0 selects 1). Needs `vocab_tensor`. The
+    /// reader then computes `max(top_k_singular, rank_k, vocab_top_k)`
+    /// triplets; `singular`, `rank_profile`, the Marchenko-Pastur block and
+    /// the rank-k block still use their own counts, so raising this never
+    /// changes them.
+    #[serde(skip_serializing_if = "is_default_vocab_top_k")]
+    pub vocab_top_k: usize,
+}
+
+/// Default `--vocab-top-k`: the `u_1` readout only.
+pub const VOCAB_TOP_K_DEFAULT: usize = 1;
+
+fn is_default_vocab_top_k(v: &usize) -> bool {
+    *v <= VOCAB_TOP_K_DEFAULT
 }
 
 /// Default `sigma_1 / sigma_MP` flag threshold.
@@ -156,8 +172,8 @@ pub struct VocabProjection {
     /// on vocabulary size and on the score distribution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centered_cosine: Option<CenteredCosine>,
-    /// The centered-cosine readout of every computed left singular vector
-    /// `u_1 .. u_k` (`k` = `--top-k-singular`), see [`CenteredCosineTopK`].
+    /// The centered-cosine readout of the left singular vectors `u_1 .. u_k`
+    /// (`k` = `--vocab-top-k`, default 1), see [`CenteredCosineTopK`].
     /// Entry 1 repeats `centered_cosine` (same numbers).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centered_cosine_top_k: Option<CenteredCosineTopK>,
@@ -1038,8 +1054,8 @@ struct Analyzed {
     v1: Option<Vec<f64>>,
     /// `(sigma_i, u_i)` for the `--rank-k` leading directions (empty when off).
     uk: Vec<(f64, Vec<f64>)>,
-    /// `u_2 .. u_k` of the `--top-k-singular` triplets, for the top-k
-    /// vocabulary readout.
+    /// `u_2 .. u_k` (`k` = `--vocab-top-k`), for the top-k vocabulary
+    /// readout (empty without a vocabulary tensor).
     rest: Vec<(SingularInfo, Vec<f64>)>,
 }
 
@@ -1115,6 +1131,7 @@ fn analyze_tensor(
     mp: Option<f64>,
     reference: &RefArg,
     rank_k: usize,
+    vocab_k: usize,
 ) -> Result<Analyzed> {
     let mut spec = TensorSpectrum {
         name: t.name.clone(),
@@ -1285,11 +1302,15 @@ fn analyze_tensor(
         return Ok(res);
     }
     let k = top_k.min(m.rows).min(m.cols);
-    // `--rank-k` may need more triplets than `top_k`. Power iteration with
-    // deflation is sequential, so the first `k` of `k_all` are bit-identical to
-    // a `k`-triplet run; the extras feed only the rank-k block.
-    let k_all = top_k.max(rank_k).min(m.rows).min(m.cols);
+    // `--rank-k` and `--vocab-top-k` may need more triplets than `top_k`.
+    // Power iteration with deflation is sequential, so the first `k` of
+    // `k_all` are bit-identical to a `k`-triplet run. `extra` (up to
+    // `max(top_k, rank_k)`) feeds the rank-k block and the rank profile;
+    // `vocab_extra` feeds only the top-k vocabulary readout.
+    let k_spec = top_k.max(rank_k).min(m.rows).min(m.cols);
+    let k_all = k_spec.max(vocab_k.min(m.rows).min(m.cols));
     let mut trips = top_singular(&m, k_all)?;
+    let vocab_extra: Vec<Triplet> = if trips.len() > k_spec { trips.split_off(k_spec) } else { vec![] };
     let extra: Vec<Triplet> = if trips.len() > k { trips.split_off(k) } else { vec![] };
     for tr in &trips {
         spec.singular.push(tr.info.clone());
@@ -1343,7 +1364,8 @@ fn analyze_tensor(
         let _ = tr.sigma;
     }
     res.spec = spec;
-    res.rest = trips.iter().skip(1).map(|t| (t.info.clone(), t.u.clone())).collect();
+    res.rest =
+        trips.iter().chain(extra.iter()).chain(vocab_extra.iter()).take(vocab_k).skip(1).map(|t| (t.info.clone(), t.u.clone())).collect();
     res.u1 = Some(u1);
     res.v1 = Some(v1);
     Ok(res)
@@ -1774,6 +1796,15 @@ fn normalize(mut o: ReadOptions) -> Result<ReadOptions> {
     if o.top_cols > 1 << 20 || o.top_k_singular > 64 {
         return Err(Error::msg(format!("top-cols must be in [1,{}] and top-k-singular in [1,64]", 1 << 20)));
     }
+    if o.vocab_top_k == 0 {
+        o.vocab_top_k = VOCAB_TOP_K_DEFAULT;
+    }
+    if o.vocab_top_k > 64 {
+        return Err(Error::msg("vocab-top-k must be in [1,64]"));
+    }
+    if o.vocab_top_k > VOCAB_TOP_K_DEFAULT && o.vocab_tensor.is_empty() {
+        return Err(Error::msg("vocab-top-k requires vocab-tensor"));
+    }
     if !o.tensor.is_empty() {
         path_match(&o.tensor, "")?;
     }
@@ -1992,7 +2023,8 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
                 None => RefArg::Missing(format!("tensor {:?} is absent from the reference checkpoint", t.name)),
             },
         };
-        let mut a = analyze_tensor(model.bytes(), t, o.top_cols, o.top_k_singular, o.detect_anomalies, mp, &rarg, o.rank_k)?;
+        let vocab_k = if vocab.is_some() { o.vocab_top_k } else { 0 };
+        let mut a = analyze_tensor(model.bytes(), t, o.top_cols, o.top_k_singular, o.detect_anomalies, mp, &rarg, o.rank_k, vocab_k)?;
         if let Some(ri) = rep.reference.as_mut() {
             if a.spec.reference_diff.is_none() {
                 a.spec.reference_diff = Some(ReferenceDiff {

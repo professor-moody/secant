@@ -76,6 +76,7 @@ secant read \
   [--top-cols <0..1048576, default 64; 0 selects default>] \
   [--top-k-singular <0..64, default 4; 0 selects default>] \
   [--vocab-tensor <unembedding tensor> [--vocab-model <checkpoint holding it>]] \
+  [--vocab-top-k <0..64, default 1; 0 selects default; needs --vocab-tensor>] \
   [--reference <base checkpoint>] \
   [--detect-anomalies] \
   [--marchenko-pastur [--mp-threshold <ratio, default 1.5>]] \
@@ -102,16 +103,16 @@ How the centered cosine works:
 
 All new fields are additive; every existing field is unchanged.
 
-#### Lower singular vectors (`--top-k-singular`)
+#### Lower singular vectors (`--vocab-top-k`)
 
-`vocab_projection.centered_cosine_top_k` (on `main`, unreleased) applies the same readout to every computed left singular vector `u_1 .. u_k`, where `k` is `--top-k-singular` (default 4).
+`vocab_projection.centered_cosine_top_k` (on `main`, unreleased) applies the same readout to the left singular vectors `u_1 .. u_k`, where `k` is `--vocab-top-k` (default 1). `--top-k-singular` (default 4) sets only how many triplets `singular` lists; when `--vocab-top-k` is larger, the reader computes the extra triplets for the readout without listing them.
 
 - **Fields:** `vectors_scanned`, `sigma_floor_relative` (0.01), `max_topk_centered_cosine`, `best_singular_index` (1-based; lowest index on ties) and `vectors[]` entries of `index`, `sigma`, `converged`, `counted`, `status`, `spike` and the four most promoted and suppressed tokens. Entry 1 repeats `centered_cosine`.
 - **Which vectors count:** a vector counts toward the maximum when it is `u_1`, or when its power iteration converged and `sigma_i >= 0.01 * sigma_1`. The floor keeps out the tiny directions left by rounding an edited tensor to its storage dtype, whose token readout can be as spiky as a real edit.
-- **Choosing `k`:** an edit hidden under `r` stronger directions of `Delta W` is `u_(r+1)`, so `--top-k-singular` must exceed `r` to reach it. Each extra vector adds one power iteration and one pass over the vocabulary.
+- **Choosing `k`:** an edit hidden under `r` stronger directions of `Delta W` is `u_(r+1)`, so `--vocab-top-k` must exceed `r` to reach it. Each extra vector adds one power iteration and one pass over the vocabulary.
 
 ```{warning}
-A larger `k` also raises the spikes of benign changes, so compare a result only with benign changes read at the same `k`.
+A larger `k` also raises the spikes of benign changes. On the held-out single-layer set, `k = 4` lowers the trained LoRA backdoors above the benign maximum from 27 of 27 to 0 of 27 (Pythia) and 26 of 27 (TinyLlama) and still misses the E3 8x edit at `u_17`. Compare a result only with benign changes read at the same `k`.
 ```
 
 #### Anomaly score (`--reference` with `--vocab-tensor`)
@@ -180,7 +181,7 @@ Runs the same reader as `read` with `--detect-anomalies --marchenko-pastur` (plu
 secant audit-trojan --model <path> [--tensor <glob>] \
   [--vocab-tensor <name>] [--vocab-model <base_model>] \
   [--adapter-config <adapter_config.json>] [--rank-k <1|2|4|8>] \
-  [--top-k-singular <k>] [--mp-threshold <r>] [--top <rows>] [--json]
+  [--top-k-singular <k>] [--vocab-top-k <k>] [--mp-threshold <r>] [--top <rows>] [--json]
 ```
 
 The detector has two stages:

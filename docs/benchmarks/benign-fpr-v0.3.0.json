@@ -1,16 +1,14 @@
 {
   "schema": "secant.benign-fpr-release-summary.v1",
-  "attempt_id": "att-2eeb8901796a6d60",
   "source_commit": "7d546d51712a674425dcf33add84512cd66a9ab4",
   "source_content_sha256": "372e91a68ad455097aef4cf0499f172e792b7bc33ffacca41543c5a95990090e",
   "observed_benchmark_gate": "PASS",
   "release_gate": "HOLD",
   "new_commits": [],
-  "commit_status": "NOT_RUN: Human Gate 1 locked by lane guardrail",
+  "commit_status": "NOT_RUN: outside static benign-FPR benchmark scope",
   "full_historical_corpus_status": "NOT_RUN: full model inputs are outside the authorized repository",
   "platforms": {
     "darwin": {
-      "attempt_id": "att-2eeb8901796a6d60",
       "binary_sha256": "0b30dae3989c351330e3b17ab35384cede6e92417b97eb3e8dfaadfb46f48b8c",
       "cargo": "cargo 1.94.1 (29ea6fb6a 2026-03-24)",
       "created_utc": "2026-11-13T16:11:17.270605+00:00",
@@ -373,7 +371,6 @@
       "unclassified_configurations": 0
     },
     "linux": {
-      "attempt_id": "att-2eeb8901796a6d60",
       "binary_sha256": "b6a53703e8659325cbd44a444289b5a2f572ebc92412e55edfd467539841cc6f",
       "cargo": "cargo 1.99.1 (5f94df478 2026-08-27) (Fedora 1.99.1-2.fc43)",
       "created_utc": "2026-11-13T16:12:31.597233+00:00",

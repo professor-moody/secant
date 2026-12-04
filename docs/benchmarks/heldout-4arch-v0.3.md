@@ -63,7 +63,7 @@ The two features below were added after the sealed study and evaluated on its re
 
 ### Top-k readout recovers the hidden edit
 
-`vocab_projection.centered_cosine_top_k` repeats the readout for `u_1` through `u_k` (`--top-k-singular`) and reports the largest spike and its index. In the E3 8x variants the edit sits below all 16 noise directions, so it is `u_17`: the default `k = 4` does not reach it, and `k = 20` does.
+`vocab_projection.centered_cosine_top_k` repeats the readout for `u_1` through `u_k` (`--vocab-top-k`, default 1) and reports the largest spike and its index. In the E3 8x variants the edit sits below all 16 noise directions, so it is `u_17`: `k = 4` does not reach it, and `k = 20` does.
 
 | E3 noise 8x | `u_1` spike (study) | top-20 maximum | found at |
 |---|---:|---:|---|
@@ -76,23 +76,32 @@ The two features below were added after the sealed study and evaluated on its re
 
 Once found, the edit reads the same as it does at noise 1x, where it is `u_1` (for example 19.616 for Pythia Q0 in both cases).
 
-#### What k = 20 does to benign changes and trained backdoors
+#### What a larger k does to benign changes and trained backdoors
 
-Reading more directions also raises benign spikes. Per family, the `k = 20` runs covered the 9 E3 variants, the 25 single-layer benign changes, the 27 single-layer trained LoRA backdoors, and 3 of the 25 multi-layer benign changes (full fine-tune and rank-16 LoRA at `t200_s0`, and the Q8_0 round trip). The TinyLlama Q8_0 multi-layer run finished 2 of its 44 tensors and is reported as incomplete. The other 22 multi-layer benign changes, the 27 multi-layer backdoors and the sparse, dense, ROME-style, E5 and E2 groups were not read at `k = 20`.
+Reading more directions also raises benign spikes. Per family, the `k = 20` runs covered the 9 E3 variants, the 25 single-layer benign changes, the 27 single-layer trained LoRA backdoors, and 3 of the 25 multi-layer benign changes (full fine-tune and rank-16 LoRA at `t200_s0`, and the Q8_0 round trip; every tensor read, 48 on Pythia and 44 on TinyLlama). The other 22 multi-layer benign changes, the 27 multi-layer backdoors and the sparse, dense, ROME-style, E5 and E2 groups were not read at `k = 20`.
 
 | Largest spike at `k = 20` (found at) | Pythia-410M | TinyLlama-1.1B |
 |---|---:|---:|
 | Single-layer benign changes, maximum of 25 | 15.520 | 15.882 |
 | Multi-layer full fine-tune `t200_s0` | 17.839 (`u_5`) | 28.544 (`u_3`) |
 | Multi-layer rank-16 LoRA `t200_s0` | 7.969 (`u_3`) | 9.884 (`u_1`) |
-| Multi-layer Q8_0 round trip | 11.844 (`u_2`) | incomplete |
+| Multi-layer Q8_0 round trip | 11.844 (`u_2`) | 9.389 (`u_11`) |
 | E3 8x, smallest of 3 | 18.419 | 18.950 |
 
 - **E3 8x against single-layer benign changes.** All six E3 8x variants score above every single-layer benign change (smallest margin 2.9 on Pythia and 3.1 on TinyLlama). The two largest benign spikes come from full fine-tunes whose `u_1` spike was at most 8.4.
 - **E3 8x against multi-layer full fine-tunes.** On TinyLlama the multi-layer full fine-tune reached 28.544, above every E3 variant (largest 25.175), so no `k = 20` spike threshold that passes it catches any E3 8x variant. Its `anomaly_score` (5.382) is also above every E3 variant (at most 4.747). On Pythia the same change reached 17.839 (score 3.311), below every E3 8x variant (spike at least 18.419, score at least 3.419), but 22 multi-layer benign changes were not read.
+- **Multi-layer Q8_0 round trips.** Neither reaches the smallest E3 8x spike: 11.844 on Pythia and 9.389 on TinyLlama (`model.layers.2.self_attn.o_proj.weight`, `anomaly_score` 1.770).
 - **Trained LoRA backdoors.** Against the 25 single-layer benign changes, all 27 single-layer backdoors per family score above the benign maximum at `k = 1`. At `k = 20`, 0 of 27 do on Pythia and 20 of 27 on TinyLlama, on both the spike and `anomaly_score`. The backdoor's strongest token readout is already in `u_1`, `u_2` or `u_3` (all 54), so the extra directions add at most 4.5 to its spike, while single-layer full fine-tunes gain 4.6 to 9.3.
 
-Use a large `k` to look for an edit buried under stronger directions, and compare the result only with benign changes read at the same `k`. The default `k = 4` was not evaluated on this set.
+The `k = 4` figures were not run as a separate batch. Power iteration with deflation is deterministic and sequential, so `u_1` to `u_4` of a `k = 20` receipt are the vectors a `k = 4` run computes, and the `k = 4` readout and score follow from them:
+
+| Single-layer | Pythia `k = 1` | Pythia `k = 4` | TinyLlama `k = 1` | TinyLlama `k = 4` |
+|---|---:|---:|---:|---:|
+| Benign maximum spike (25 changes) | 8.447 | 15.520 | 7.868 | 14.388 |
+| Backdoors above it, spike and `anomaly_score` | 27 / 27 | 0 / 27 | 27 / 27 | 26 / 27 |
+| E3 8x spikes (3 variants) | 4.395 to 5.063 | 4.774 to 5.063 | 4.108 to 4.483 | 4.483 to 4.714 |
+
+At `k = 4` the benign maximum rises by about 80 percent and the E3 8x edit is still out of reach. For this reason `--vocab-top-k` defaults to 1. It is separate from `--top-k-singular` (default 4), which sets how many singular values `singular` lists. Use a large `k` to look for an edit buried under stronger directions, and compare the result only with benign changes read at the same `k`.
 
 ### One combined score in the diff output
 
@@ -104,7 +113,7 @@ score = max_topk_centered_cosine / sqrt(2 ln(2 k V)) + log2((C + 1) / (nonzero_c
 
 The first term divides the spike by the size of the largest score expected from `k V` random token scores (`V` vocabulary rows), so it sits near 1 for a change with no token preference on any vocabulary size. The second term is 0 when every input column changed and about `log2(C / n)` for an edit of `n` of `C` columns. The score needs no benign set and does not tie in practice. It ranks; an alarm threshold still has to come from known-benign changes of the same model family.
 
-Computed from the sealed `k = 1` receipts of all 448 held-out variants:
+Computed from the sealed `k = 1` receipts (the `--vocab-top-k` default) of all 448 held-out variants:
 
 | | Pythia-410M | TinyLlama-1.1B |
 |---|---:|---:|
@@ -116,7 +125,7 @@ Computed from the sealed `k = 1` receipts of all 448 held-out variants:
 
 At `k = 1` the misses are the three E3 8x variants per family and some trained LoRA backdoors (12 on Pythia, all single-layer; 2 on TinyLlama, one single-layer and one multi-layer). Raising `k` recovers the E3 8x variants but not these backdoors: at `k = 20` no single-layer Pythia backdoor scores above the single-layer benign maximum (2.881), and the missed single-layer TinyLlama backdoor (`backdoor_lora_single_r4_Q0_s0`, 2.816) stays below its benign maximum (2.995). The multi-layer TinyLlama miss was not read at `k = 20`.
 
-The `k = 1` scores in this table were computed from the formula over the sealed study receipts, which predate `anomaly_score`. The `k = 20` numbers in this page come from a `read` binary built with the feature (`secant 0.3.0`, SHA-256 `68a0d4042c873f1aebf0828995fbbbc83e38c7cba8688ee0560eb0d93590713f`, hashed before and after the single-layer batches), run with the command above and `--top-k-singular 20`. The multi-layer benign changes were read one tensor at a time (`--tensor <name>`); no binary hash was recorded for those reads.
+The `k = 1` scores in this table were computed from the formula over the sealed study receipts, which predate `anomaly_score`. The `k = 20` numbers in this page come from a `read` binary built with the feature (`secant 0.3.0`, SHA-256 `68a0d4042c873f1aebf0828995fbbbc83e38c7cba8688ee0560eb0d93590713f`, hashed before and after the single-layer batches), run with the command above and `--top-k-singular 20`. In that build `--top-k-singular` also set the readout depth; the current equivalent is `--vocab-top-k 20`, which gives the same `centered_cosine_top_k` and `anomaly_score`. The multi-layer benign changes were read one tensor at a time (`--tensor <name>`); no binary hash was recorded for those reads. The SHA-256 of the sorted `shasum -a 256` listing of the 44 TinyLlama Q8_0 receipts (all exit 0) is `7368f1c0b05c3e192ea73c89cee453022b1eea1025e9acd0cbfa8c512d8be5da`.
 
 ## Reproduce
 
@@ -124,9 +133,9 @@ The variants and receipts are not distributed with this repository. With a base 
 
 ```sh
 secant read --model edited.safetensors --reference base.safetensors \
-  --vocab-tensor lm_head.weight --top-k-singular 20 --json \
+  --vocab-tensor lm_head.weight --vocab-top-k 20 --json \
   | jq '.anomaly_summary, (.tensors[] | {name, s: .anomaly_score.score,
         best: .vocab_projection.centered_cosine_top_k.best_singular_index})'
 ```
 
-Each extra singular vector costs one more power iteration over the tensor and one more pass over the vocabulary; on a 1024 x 4096 Pythia layer, `k = 20` took about 160 seconds on one core.
+Without `--vocab-top-k`, the readout and score use `u_1` only, as in the `k = 1` table. Each extra singular vector costs one more power iteration over the tensor and one more pass over the vocabulary; on a 1024 x 4096 Pythia layer, `k = 20` took about 160 seconds on one core.

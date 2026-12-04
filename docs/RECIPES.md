@@ -449,7 +449,7 @@ python3 scripts/bench_benign_fpr.py --run-dir data/benign_fpr_v030/my-scanner-ch
 - The runner hashes inputs and binaries before and after each scan and records controls, incomplete checks, and repeats.
 - The [retained benchmark](benchmarks/benign-fpr-v0.3.0.md) explains the denominator and the cross-platform comparison.
 
-Verify the retained benchmark files from the repository root (the JSON's SHA-256 is `d7fafdbf294a91b829def8320ca0813de9ca19845117deca29c4264fa7a40f4f`):
+Verify the retained benchmark files from the repository root (the JSON's SHA-256 is `a6ff00d93a56bbab41610c0011d59861cc2ec553284e644c9c2b90470cca08fb`):
 
 ```sh
 shasum -a 256 -c docs/benchmarks/SHA256SUMS

@@ -77,7 +77,7 @@ What it reports per changed tensor:
 
 - The size and shape of the change (`stable_rank`, `nonzero_columns`).
 - Which vocabulary tokens the leading change pushes toward (`centered_cosine`).
-- With `--top-k-singular k`, the first `k` directions of the change (`centered_cosine_top_k`) and one `anomaly_score` per tensor.
+- One `anomaly_score` per tensor; `--vocab-top-k k` extends it and the token readout (`centered_cosine_top_k`) from the leading direction to the first `k`.
 
 The comparison runs over the candidate's tensor names, so a tensor that exists only in the base is not listed; [Recipe 1](RECIPES.md#recipe-1-diff-against-a-base-model) shows how to check both name sets.
 

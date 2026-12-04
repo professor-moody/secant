@@ -535,6 +535,8 @@ fn lora_adapter_fails_closed_on_contradictions_and_bad_combinations() {
     // reference and MP threshold are undefined for an adapter
     assert_eq!(secant(&["audit-trojan", "--model", &ad, "--reference", &head]).0, 2);
     assert_eq!(secant(&["audit-trojan", "--model", &ad, "--mp-threshold", "2"]).0, 2);
+    let (code, _, out) = secant(&["audit-trojan", "--model", &ad, "--vocab-top-k", "4"]);
+    assert!(code == 2 && out.contains("--vocab-top-k is not defined for a LoRA adapter"), "{}", out);
     // an adapter has no unembedding of its own
     assert_eq!(secant(&["audit-trojan", "--model", &ad, "--vocab-tensor", "lm_head.weight"]).0, 2);
     assert_eq!(secant(&["audit-trojan", "--model", &ad, "--vocab-model", &head]).0, 2);

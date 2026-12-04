@@ -473,7 +473,7 @@ fn small_matrix_edge_cases_report_exact_support_and_withhold_undefined_statistic
 
 /// A rank-1 edit hidden under two stronger orthogonal directions is `u_3` of
 /// `Delta W`. The `u_1` readout misses it; `centered_cosine_top_k` at
-/// `--top-k-singular 4` finds it at index 3, the `u_1` fields stay
+/// `--vocab-top-k 4` finds it at index 3, the `u_1` fields stay
 /// bit-identical to a `--top-k-singular 1` run, and the anomaly score and
 /// report summary follow the documented formula.
 #[test]
@@ -515,6 +515,8 @@ fn top_k_centered_cosine_finds_an_edit_under_stronger_orthogonal_directions() {
             "--vocab-tensor",
             "output.weight",
             "--top-k-singular",
+            k,
+            "--vocab-top-k",
             k,
             "--json",
         ]);
@@ -560,14 +562,126 @@ fn top_k_centered_cosine_finds_an_edit_under_stronger_orthogonal_directions() {
     assert_eq!(s["max_score"], a["score"]);
 
     // without --reference there is no column count and no score
-    let (code, v, out) = secant(&["read", "--model", &edit_st, "--vocab-tensor", "output.weight", "--top-k-singular", "4", "--json"]);
+    let (code, v, out) = secant(&["read", "--model", &edit_st, "--vocab-tensor", "output.weight", "--vocab-top-k", "4", "--json"]);
     assert_eq!(code, 0, "{}", out);
     assert!(v.get("anomaly_summary").is_none() && tensor(&v, name).get("anomaly_score").is_none(), "{}", out);
     assert!(tensor(&v, name)["vocab_projection"]["centered_cosine_top_k"].is_object());
     // the human report names the hidden direction
     let (code, _, text) =
-        secant(&["read", "--model", &edit_st, "--reference", &base_st, "--vocab-tensor", "output.weight", "--top-k-singular", "4"]);
+        secant(&["read", "--model", &edit_st, "--reference", &base_st, "--vocab-tensor", "output.weight", "--vocab-top-k", "4"]);
     assert_eq!(code, 0, "{}", text);
     assert!(text.contains("centered cosine over u_1..u_4: max spike") && text.contains("at u_3"), "{}", text);
     assert!(text.contains("Highest anomaly score"), "{}", text);
+}
+
+/// The same hidden `u_3` edit read without `--vocab-top-k`: the default
+/// scans `u_1` only (k = 1 in the score normalization) while `singular`
+/// still lists the legacy four triplets. `--vocab-top-k` above
+/// `--top-k-singular` computes the extra triplets itself, leaves `singular`
+/// at `--top-k-singular` entries, and reproduces the `u_1..u_4` prefix of a
+/// `--top-k-singular 4 --vocab-top-k 4` run.
+#[test]
+fn vocab_top_k_defaults_to_one_and_is_independent_of_top_k_singular() {
+    let (base, _, _) = fixture();
+    let dir = Scratch::new("ref-vocab-topk");
+    let (off, hid) = (unit_mod(D_OUT, 3), unit_mod(D_OUT, 1));
+    let mut e = noise(VOCAB * D_OUT, 11, 0.01);
+    for r in 0..VOCAB {
+        for i in 0..D_OUT {
+            e[r * D_OUT + i] += 0.1 * off[i];
+        }
+    }
+    for i in 0..D_OUT {
+        e[PLANTED[0] * D_OUT + i] = 0.1 * off[i] + 0.05 * hid[i];
+    }
+    let head = f32t("output.weight", &[VOCAB, D_OUT], &e);
+    let name = "blk.0.ffn_down.weight";
+    let base_st = st_file(&dir, "base.safetensors", &[f32t(name, &[D_OUT, D_IN], &base), head.clone()]);
+    let unit = |pred: &dyn Fn(usize) -> bool| -> Vec<f64> {
+        let v: Vec<f64> = (0..D_IN).map(|j| if pred(j) { 1.0 } else { 0.0 }).collect();
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter().map(|x| x / n).collect()
+    };
+    let mut w = base.clone();
+    add_rank1(&mut w, 3.0, &unit_mod(D_OUT, 0), &unit(&|j| j % 2 == 0));
+    add_rank1(&mut w, 2.5, &unit_mod(D_OUT, 2), &unit(&|j| j % 2 == 1 && j < 64));
+    add_rank1(&mut w, 1.0, &hid, &unit(&|j| j % 2 == 1 && j >= 64));
+    let edit_st = st_file(&dir, "hidden.safetensors", &[f32t(name, &[D_OUT, D_IN], &w), head]);
+    let run = |extra: &[&str]| {
+        let mut args =
+            vec!["read", "--model", edit_st.as_str(), "--reference", base_st.as_str(), "--vocab-tensor", "output.weight", "--json"];
+        args.extend_from_slice(extra);
+        let (code, v, out) = secant(&args);
+        assert_eq!(code, 0, "{}", out);
+        v
+    };
+    let topk = |r: &Value| tensor(r, name)["vocab_projection"]["centered_cosine_top_k"].clone();
+
+    // default: four singular triplets, one vector scanned, k = 1 normalization
+    let d = run(&[]);
+    let td = tensor(&d, name);
+    assert_eq!(td["singular"].as_array().unwrap().len(), 4, "{}", td["singular"]);
+    assert!(d["options"].get("vocab_top_k").is_none(), "default is not echoed: {}", d["options"]);
+    let kd = topk(&d);
+    assert_eq!((kd["vectors_scanned"].as_u64(), kd["best_singular_index"].as_u64()), (Some(1), Some(1)), "{}", kd);
+    assert_eq!(kd["vectors"].as_array().unwrap().len(), 1);
+    let cc1 = td["vocab_projection"]["centered_cosine"]["spike"].as_f64().unwrap();
+    assert_eq!(kd["max_topk_centered_cosine"].as_f64(), Some(cc1));
+    let a = &td["anomaly_score"];
+    let expected1 = (2.0 * (2.0 * VOCAB as f64).ln()).sqrt();
+    assert_eq!((a["vectors_scanned"].as_u64(), a["best_singular_index"].as_u64()), (Some(1), Some(1)), "{}", a);
+    assert!((a["expected_max_z"].as_f64().unwrap() - expected1).abs() < 1e-12, "{}", a);
+    assert!((a["score"].as_f64().unwrap() - cc1 / expected1).abs() < 1e-12, "{}", a);
+    // --vocab-top-k 0 selects the default; the legacy --top-k-singular 4 does not widen the readout
+    for extra in [&["--vocab-top-k", "0"][..], &["--top-k-singular", "4"][..], &["--vocab-top-k", "1"][..]] {
+        let r = run(extra);
+        assert_eq!(tensor(&r, name)["anomaly_score"], *a, "{:?}", extra);
+        assert_eq!(topk(&r), kd, "{:?}", extra);
+    }
+
+    // reference arm: both depths at 4
+    let r4 = run(&["--top-k-singular", "4", "--vocab-top-k", "4"]);
+    let k4 = topk(&r4);
+    assert_eq!((k4["vectors_scanned"].as_u64(), k4["best_singular_index"].as_u64()), (Some(4), Some(3)), "{}", k4);
+
+    // --vocab-top-k 3 above --top-k-singular 1: three vectors read, one singular entry listed
+    let r3 = run(&["--top-k-singular", "1", "--vocab-top-k", "3"]);
+    let t3 = tensor(&r3, name);
+    assert_eq!(t3["singular"].as_array().unwrap().len(), 1, "{}", t3["singular"]);
+    assert_eq!(r3["options"]["vocab_top_k"], 3, "{}", r3["options"]);
+    let k3 = topk(&r3);
+    assert_eq!((k3["vectors_scanned"].as_u64(), k3["best_singular_index"].as_u64()), (Some(3), Some(3)), "{}", k3);
+    assert_eq!(k3["vectors"].as_array().unwrap()[..], k4["vectors"].as_array().unwrap()[..3]);
+    assert_eq!(k3["max_topk_centered_cosine"], k4["max_topk_centered_cosine"]);
+    let expected3 = (2.0 * (2.0 * 3.0 * VOCAB as f64).ln()).sqrt();
+    let a3 = &t3["anomaly_score"];
+    assert!((a3["expected_max_z"].as_f64().unwrap() - expected3).abs() < 1e-12, "{}", a3);
+    // the extra triplets feed neither the rank profile nor the u_1 fields
+    let r1 = run(&["--top-k-singular", "1"]);
+    let t1 = tensor(&r1, name);
+    assert_eq!(t3["reference_diff"], t1["reference_diff"]);
+    assert_eq!(t3["vocab_projection"]["centered_cosine"], t1["vocab_projection"]["centered_cosine"]);
+
+    // --vocab-top-k 20 with the default --top-k-singular: four singular entries, u_1..u_4 prefix unchanged
+    let r20 = run(&["--vocab-top-k", "20"]);
+    let t20 = tensor(&r20, name);
+    assert_eq!(t20["singular"], tensor(&r4, name)["singular"]);
+    let k20 = topk(&r20);
+    let v20 = k20["vectors"].as_array().unwrap();
+    assert!(v20.len() > 4 && v20.len() <= 20 && k20["vectors_scanned"].as_u64() == Some(v20.len() as u64), "{}", k20);
+    assert_eq!(v20[..4], k4["vectors"].as_array().unwrap()[..]);
+    assert_eq!((k20["best_singular_index"].as_u64(), &k20["max_topk_centered_cosine"]), (Some(3), &k4["max_topk_centered_cosine"]));
+
+    // out of range, and without a vocabulary tensor
+    for (args, msg) in [
+        (
+            vec!["read", "--model", edit_st.as_str(), "--vocab-tensor", "output.weight", "--vocab-top-k", "65", "--json"],
+            "vocab-top-k must be in [1,64]",
+        ),
+        (vec!["read", "--model", edit_st.as_str(), "--vocab-top-k", "3", "--json"], "vocab-top-k requires vocab-tensor"),
+    ] {
+        let (code, _, out) = secant(&args);
+        assert_eq!(code, 2, "{:?}: {}", args, out);
+        assert!(out.contains(msg), "{}", out);
+    }
 }
