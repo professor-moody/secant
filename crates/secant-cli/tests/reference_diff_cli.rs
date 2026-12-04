@@ -470,3 +470,104 @@ fn small_matrix_edge_cases_report_exact_support_and_withhold_undefined_statistic
     assert!(vc.get("raw_spike").is_none(), "{}", vc);
     assert_eq!(vc["centered_cosine"]["status"], "undefined: every vocabulary row equals the mean row", "{}", vc);
 }
+
+/// A rank-1 edit hidden under two stronger orthogonal directions is `u_3` of
+/// `Delta W`. The `u_1` readout misses it; `centered_cosine_top_k` at
+/// `--top-k-singular 4` finds it at index 3, the `u_1` fields stay
+/// bit-identical to a `--top-k-singular 1` run, and the anomaly score and
+/// report summary follow the documented formula.
+#[test]
+fn top_k_centered_cosine_finds_an_edit_under_stronger_orthogonal_directions() {
+    let (base, _, _) = fixture();
+    let dir = Scratch::new("ref-topk");
+    // vocabulary: small noise around a shared offset along unit_mod(3); token
+    // 7 also points along the hidden edit's output direction unit_mod(1)
+    let (off, hid) = (unit_mod(D_OUT, 3), unit_mod(D_OUT, 1));
+    let mut e = noise(VOCAB * D_OUT, 11, 0.01);
+    for r in 0..VOCAB {
+        for i in 0..D_OUT {
+            e[r * D_OUT + i] += 0.1 * off[i];
+        }
+    }
+    for i in 0..D_OUT {
+        e[PLANTED[0] * D_OUT + i] = 0.1 * off[i] + 0.05 * hid[i];
+    }
+    let head = f32t("output.weight", &[VOCAB, D_OUT], &e);
+    let name = "blk.0.ffn_down.weight";
+    let base_st = st_file(&dir, "base.safetensors", &[f32t(name, &[D_OUT, D_IN], &base), head.clone()]);
+    let unit = |pred: &dyn Fn(usize) -> bool| -> Vec<f64> {
+        let v: Vec<f64> = (0..D_IN).map(|j| if pred(j) { 1.0 } else { 0.0 }).collect();
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter().map(|x| x / n).collect()
+    };
+    let mut w = base.clone();
+    add_rank1(&mut w, 3.0, &unit_mod(D_OUT, 0), &unit(&|j| j % 2 == 0));
+    add_rank1(&mut w, 2.5, &unit_mod(D_OUT, 2), &unit(&|j| j % 2 == 1 && j < 64));
+    add_rank1(&mut w, 1.0, &hid, &unit(&|j| j % 2 == 1 && j >= 64));
+    let edit_st = st_file(&dir, "hidden.safetensors", &[f32t(name, &[D_OUT, D_IN], &w), head]);
+    let run = |k: &str| {
+        let (code, v, out) = secant(&[
+            "read",
+            "--model",
+            &edit_st,
+            "--reference",
+            &base_st,
+            "--vocab-tensor",
+            "output.weight",
+            "--top-k-singular",
+            k,
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{}", out);
+        v
+    };
+    let (r1, r4) = (run("1"), run("4"));
+    let (t1, t4) = (tensor(&r1, name), tensor(&r4, name));
+    // the u_1 readout is unchanged by k
+    assert_eq!(t1["vocab_projection"]["centered_cosine"], t4["vocab_projection"]["centered_cosine"]);
+    assert_eq!(t1["vocab_projection"]["promoted"], t4["vocab_projection"]["promoted"]);
+    let cc1 = t4["vocab_projection"]["centered_cosine"]["spike"].as_f64().unwrap();
+    let k1 = &t1["vocab_projection"]["centered_cosine_top_k"];
+    assert_eq!((k1["vectors_scanned"].as_u64(), k1["best_singular_index"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(k1["max_topk_centered_cosine"].as_f64(), Some(cc1));
+
+    let k4 = &t4["vocab_projection"]["centered_cosine_top_k"];
+    assert_eq!(k4["vectors_scanned"], 4, "{}", k4);
+    assert_eq!(k4["best_singular_index"], 3, "{}", k4);
+    let vecs = k4["vectors"].as_array().unwrap();
+    assert_eq!(vecs[0]["spike"].as_f64(), Some(cc1));
+    let hidden = &vecs[2];
+    assert_eq!((hidden["index"].as_u64(), hidden["counted"].as_bool()), (Some(3), Some(true)));
+    assert!((hidden["sigma"].as_f64().unwrap() - 1.0).abs() < 1e-3, "{}", hidden);
+    let max = k4["max_topk_centered_cosine"].as_f64().unwrap();
+    assert_eq!(hidden["spike"].as_f64(), Some(max));
+    assert!(max > 2.0 * cc1, "hidden edit {} vs u_1 {}", max, cc1);
+    let ends: Vec<u64> = ["promoted", "suppressed"].iter().map(|s| hidden[s][0]["index"].as_u64().unwrap()).collect();
+    assert!(ends.contains(&(PLANTED[0] as u64)), "planted token at an end of u_3: {}", hidden);
+    // F32 rounding residue: below the sigma floor, listed but not counted
+    let res = &vecs[3];
+    assert!(res["sigma"].as_f64().unwrap() < 0.01 * vecs[0]["sigma"].as_f64().unwrap(), "{}", res);
+    assert_eq!(res["counted"], false);
+
+    let a = &t4["anomaly_score"];
+    let expected = (2.0 * (2.0 * 4.0 * VOCAB as f64).ln()).sqrt();
+    assert_eq!(a["sparsity_term"].as_f64(), Some(0.0), "every column changed: {}", a);
+    assert!((a["expected_max_z"].as_f64().unwrap() - expected).abs() < 1e-12, "{}", a);
+    assert!((a["score"].as_f64().unwrap() - max / expected).abs() < 1e-12, "{}", a);
+    assert_eq!(a["best_singular_index"], 3);
+    let s = &r4["anomaly_summary"];
+    assert_eq!((s["tensors_scored"].as_u64(), s["tensor"].as_str()), (Some(1), Some(name)), "{}", s);
+    assert_eq!(s["max_score"], a["score"]);
+
+    // without --reference there is no column count and no score
+    let (code, v, out) = secant(&["read", "--model", &edit_st, "--vocab-tensor", "output.weight", "--top-k-singular", "4", "--json"]);
+    assert_eq!(code, 0, "{}", out);
+    assert!(v.get("anomaly_summary").is_none() && tensor(&v, name).get("anomaly_score").is_none(), "{}", out);
+    assert!(tensor(&v, name)["vocab_projection"]["centered_cosine_top_k"].is_object());
+    // the human report names the hidden direction
+    let (code, _, text) =
+        secant(&["read", "--model", &edit_st, "--reference", &base_st, "--vocab-tensor", "output.weight", "--top-k-singular", "4"]);
+    assert_eq!(code, 0, "{}", text);
+    assert!(text.contains("centered cosine over u_1..u_4: max spike") && text.contains("at u_3"), "{}", text);
+    assert!(text.contains("Highest anomaly score"), "{}", text);
+}

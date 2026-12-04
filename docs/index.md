@@ -6,7 +6,7 @@ Secant is a standalone Rust CLI (no Python, no GPU) for auditing, diffing, and e
 cargo install --git https://github.com/professor-moody/secant --locked secant-cli
 ```
 
-This builds `main`. The latest release is `v0.3.0` (add `--tag v0.3.0` to pin it). Integer SafeTensors passthrough, `tokenizer.json` and nested-config checks, the `rank_profile` and `centered_cosine` diff fields, and `--vocab-model` for base checkpoints were added on `main` after that tag and are not yet in a release.
+This builds `main`. The latest release is `v0.3.0` (add `--tag v0.3.0` to pin it). Integer SafeTensors passthrough, `tokenizer.json` and nested-config checks, the `rank_profile` and `centered_cosine` diff fields, the top-k `centered_cosine_top_k` readout and `anomaly_score`, and `--vocab-model` for base checkpoints were added on `main` after that tag and are not yet in a release.
 
 ## Four Jobs Secant Does
 
@@ -25,7 +25,7 @@ Pass `--sarif scan.sarif` for GitHub Code Scanning, or add `--clamp-nonfinite --
 
 ### 2. Diff against a base or audit a LoRA adapter
 
-For a merged fine-tune, merge, or quant, `--reference` compares each of its tensors with the same-named tensor in the official base. It reports the size and shape of each change (`stable_rank`, `nonzero_columns`) and which vocabulary tokens the leading change pushes toward (`centered_cosine`). The comparison runs over the candidate's tensor names, so a tensor that exists only in the base is not listed; [Recipe 1](RECIPES.md#recipe-1-diff-against-a-base-model) shows how to check both name sets.
+For a merged fine-tune, merge, or quant, `--reference` compares each of its tensors with the same-named tensor in the official base. It reports the size and shape of each change (`stable_rank`, `nonzero_columns`) and which vocabulary tokens the leading change pushes toward (`centered_cosine`). With `--top-k-singular k` it reads the first `k` directions of the change (`centered_cosine_top_k`) and adds one `anomaly_score` per tensor. The comparison runs over the candidate's tensor names, so a tensor that exists only in the base is not listed; [Recipe 1](RECIPES.md#recipe-1-diff-against-a-base-model) shows how to check both name sets.
 
 ```sh
 secant audit-trojan --model finetune.safetensors --reference base.safetensors \
@@ -76,6 +76,7 @@ From a clone of the repository, `python3 examples/test-drive/test_drive.py` runs
 - **[PyTorch 10-Line Healing Guide](PYTORCH-10-LINE-HEALING-GUIDE.md):** runnable `ProjectThenHealLinear` example and leakage checks.
 - **[CLI, Python & C-ABI Reference](cli-and-python-reference.md):** all 16 subcommands, exit codes (`0`/`1`/`2`), JSON receipts, and `libsecant` C ABI.
 - **[Container Geometry & Payload Security](payload-security.md):** exact `sanitize` rules, exemptions, and 24-format GGUF coverage.
+- **[Held-Out Detection Benchmark](benchmarks/heldout-4arch-v0.3.md):** how well `--reference` diffs separate 968 planted edits from benign fine-tunes on four small architectures (two held out), with known gaps.
 - **[Quantized Block Surgery](quantized-surgery.md):** how `Q8_0` block edits work and why `Q4_K` patching is refused.
 - **[Offensive Researcher's Guide](OFFENSIVE-RESEARCHERS-GUIDE.md):** boundary-value fixtures (`probe`), sink scanning (`scan-sinks`), and scanner evaluation.
 - **[Mathematical Theory & Calibration](theory-and-calibration.md)** and **[Full Scientific Paper](PAPER.md):** derivations, multi-model experimental tables (0.8B--72.7B), controls, and explicit scope limits.

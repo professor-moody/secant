@@ -156,7 +156,60 @@ pub struct VocabProjection {
     /// on vocabulary size and on the score distribution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub centered_cosine: Option<CenteredCosine>,
+    /// The centered-cosine readout of every computed left singular vector
+    /// `u_1 .. u_k` (`k` = `--top-k-singular`), see [`CenteredCosineTopK`].
+    /// Entry 1 repeats `centered_cosine` (same numbers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centered_cosine_top_k: Option<CenteredCosineTopK>,
 }
+
+/// Centered-cosine spikes of `u_1 .. u_k`. An edit can sit below other
+/// directions of `Delta W` (for example a rank-1 implant hidden under
+/// stronger orthogonal noise), so its token readout is in some `u_i` with
+/// `i > 1`. `max_topk_centered_cosine` is the largest spike over the
+/// vectors that count (`counted: true`): `u_1`, and every later vector whose
+/// power iteration converged and whose singular value is at least
+/// `sigma_floor_relative * sigma_1`. `best_singular_index` is its 1-based
+/// index (lowest index on ties). Vectors that do not count are still listed.
+/// Two kinds are left out: a non-converged vector (after an exactly low-rank
+/// spectrum is used up, power iteration re-finds an earlier direction
+/// without converging), and the tiny directions left by rounding the edited
+/// weights to their storage dtype, whose token readout can be as spiky as a
+/// real edit.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CenteredCosineTopK {
+    pub vectors_scanned: usize,
+    pub sigma_floor_relative: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_topk_centered_cosine: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_singular_index: Option<usize>,
+    pub vectors: Vec<SingularVectorCosine>,
+}
+
+/// Default `sigma_floor_relative` of [`CenteredCosineTopK`].
+pub const TOPK_SIGMA_FLOOR: f64 = 1e-2;
+
+/// One `u_i` of [`CenteredCosineTopK`]: its singular value, convergence,
+/// whether it counts toward the maximum, its spike and the [`TOPK_TOKENS`]
+/// most promoted and suppressed tokens.
+#[derive(Debug, Clone, Serialize)]
+pub struct SingularVectorCosine {
+    pub index: usize,
+    pub sigma: f64,
+    pub converged: bool,
+    pub counted: bool,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spike: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted: Vec<TokenScore>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<TokenScore>,
+}
+
+/// Tokens listed per vector in [`SingularVectorCosine`].
+pub const TOPK_TOKENS: usize = 4;
 
 /// Geometry-normalized vocabulary readout of a direction `u` (unit, in the
 /// model dimension). With `mu` the mean vocabulary row:
@@ -356,6 +409,105 @@ pub struct TensorSpectrum {
     /// and vocabulary coherence of this tensor (of `Delta W` under `--reference`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank_k: Option<crate::rankk::RankK>,
+    /// Secant extension (`--reference` with `--vocab-tensor`): one number
+    /// that combines the top-k centered cosine and column sparsity of
+    /// `Delta W`, see [`AnomalyScore`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anomaly_score: Option<AnomalyScore>,
+}
+
+/// Combined anomaly score of one compared tensor:
+///
+/// * `cosine_term = max_topk_centered_cosine / expected_max_z`, where
+///   `expected_max_z = sqrt(2 ln(2 k V))` is the usual size of the largest
+///   `|z|` among `k V` independent standard normal scores (`k` vectors
+///   scanned, `V` vocabulary rows). It is near 1 for a direction with no
+///   token preference, whatever the vocabulary size or `k`.
+/// * `sparsity_term = log2((C + 1) / (n + 1))` with `C` logical input
+///   columns and `n` of them changed (add-one smoothing): 0 when every column
+///   changed, about `log2(C / n)` bits for an `n`-column edit.
+/// * `score = cosine_term + sparsity_term`.
+///
+/// The cosine term varies continuously, so two different tensors almost
+/// never tie. Neither term needs a benign reference set; the score ranks
+/// tensors and files, and any alarm threshold must still be calibrated on
+/// known-benign changes of the same model family.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnomalyScore {
+    pub score: f64,
+    pub cosine_term: f64,
+    pub sparsity_term: f64,
+    pub max_topk_centered_cosine: f64,
+    pub best_singular_index: usize,
+    pub expected_max_z: f64,
+    pub vectors_scanned: usize,
+    pub vocab_size: usize,
+    pub nonzero_columns: usize,
+    pub logical_columns: usize,
+}
+
+/// Report-level summary of [`AnomalyScore`]: the highest-scoring tensor.
+#[derive(Debug, Clone, Serialize)]
+pub struct AnomalySummary {
+    pub rule: &'static str,
+    pub tensors_scored: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_score: Option<f64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tensor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_singular_index: Option<usize>,
+}
+
+/// Rule text carried by [`AnomalySummary`].
+pub const ANOMALY_RULE: &str = "score = max_topk_centered_cosine / sqrt(2 ln(2 k V)) + log2((C + 1) / (nonzero_columns + 1)); k = vectors scanned, V = vocabulary rows, C = logical input columns; uncalibrated ranking score, not a verdict";
+
+/// The [`AnomalyScore`] of a compared 2-D tensor, or `None` when its
+/// top-k centered cosine has no maximum or its column count is unknown.
+pub fn anomaly_score(t: &TensorSpectrum) -> Option<AnomalyScore> {
+    let d = t.reference_diff.as_ref().filter(|d| d.status == "compared")?;
+    let n = d.nonzero_columns?;
+    let c = t.logical_in;
+    let vp = t.vocab.as_ref()?;
+    let tk = vp.centered_cosine_top_k.as_ref()?;
+    let (m, best) = (tk.max_topk_centered_cosine?, tk.best_singular_index?);
+    if c == 0 || vp.vocab_size == 0 || tk.vectors_scanned == 0 {
+        return None;
+    }
+    let expected = (2.0 * (2.0 * tk.vectors_scanned as f64 * vp.vocab_size as f64).ln()).sqrt();
+    let cosine_term = m / expected;
+    let sparsity_term = ((c as f64 + 1.0) / (n.min(c) as f64 + 1.0)).log2();
+    Some(AnomalyScore {
+        score: cosine_term + sparsity_term,
+        cosine_term,
+        sparsity_term,
+        max_topk_centered_cosine: m,
+        best_singular_index: best,
+        expected_max_z: expected,
+        vectors_scanned: tk.vectors_scanned,
+        vocab_size: vp.vocab_size,
+        nonzero_columns: n,
+        logical_columns: c,
+    })
+}
+
+/// The highest [`AnomalyScore`] over `tensors` (ties: first by name).
+pub fn anomaly_summary(tensors: &[TensorSpectrum]) -> AnomalySummary {
+    let mut s = AnomalySummary { rule: ANOMALY_RULE, tensors_scored: 0, max_score: None, tensor: String::new(), best_singular_index: None };
+    for t in tensors {
+        let Some(a) = t.anomaly_score.as_ref() else { continue };
+        s.tensors_scored += 1;
+        let better = match s.max_score {
+            None => true,
+            Some(m) => a.score > m || (a.score == m && t.name < s.tensor),
+        };
+        if better {
+            s.max_score = Some(a.score);
+            s.tensor = t.name.clone();
+            s.best_singular_index = Some(a.best_singular_index);
+        }
+    }
+    s
 }
 
 /// Per-tensor outcome of a `--reference` comparison. `status` is `compared`
@@ -626,6 +778,10 @@ pub struct ReadReport {
     /// vocabulary tensor was read from (bracket-hashed like the model).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vocab_source: Option<crate::lora::VocabSource>,
+    /// Secant extension (`--reference` with `--vocab-tensor`): the
+    /// highest-scoring tensor by [`AnomalyScore`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anomaly_summary: Option<AnomalySummary>,
 }
 
 // ------------------------------------------------------------------ arithmetic
@@ -882,6 +1038,9 @@ struct Analyzed {
     v1: Option<Vec<f64>>,
     /// `(sigma_i, u_i)` for the `--rank-k` leading directions (empty when off).
     uk: Vec<(f64, Vec<f64>)>,
+    /// `u_2 .. u_k` of the `--top-k-singular` triplets, for the top-k
+    /// vocabulary readout.
+    rest: Vec<(SingularInfo, Vec<f64>)>,
 }
 
 /// What `--reference` gives one tensor: nothing asked, no usable counterpart
@@ -980,8 +1139,9 @@ fn analyze_tensor(
         notes: vec![],
         reference_diff: None,
         rank_k: None,
+        anomaly_score: None,
     };
-    let mut res = Analyzed { spec: spec.clone(), u1: None, v1: None, uk: vec![] };
+    let mut res = Analyzed { spec: spec.clone(), u1: None, v1: None, uk: vec![], rest: vec![] };
     let quantized = t.is_quantized();
     if crate::dtype::is_integer_or_bool_dtype(&t.dtype) {
         res.spec.status = "skipped: integer tensor (no spectrum defined)".into();
@@ -1183,6 +1343,7 @@ fn analyze_tensor(
         let _ = tr.sigma;
     }
     res.spec = spec;
+    res.rest = trips.iter().skip(1).map(|t| (t.info.clone(), t.u.clone())).collect();
     res.u1 = Some(u1);
     res.v1 = Some(v1);
     Ok(res)
@@ -1222,12 +1383,21 @@ fn top_k_signed(v: &[f64], n: usize, largest: bool) -> Vec<usize> {
     idx
 }
 
-fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabProjection> {
-    let d = e.cols;
+/// `u` without its mean-direction component (`w`), and whether `w` has a
+/// direction of its own.
+struct CenteredDir {
+    w: Vec<f64>,
+    w_norm: f64,
+    defined: bool,
+    u_norm: f64,
+}
+
+fn centered_dir(g: &VocabGeometry, u: &[f64]) -> CenteredDir {
+    let d = u.len();
     let u_norm = norm2_nf(u);
-    // `w`: `u` without its mean-direction component. `w_tol` bounds its
-    // rounding error: the projection itself plus the angular error of the
-    // mean direction. A `w` within it has no direction of its own.
+    // `w_tol` bounds the rounding error of `w`: the projection itself plus
+    // the angular error of the mean direction. A `w` within it has no
+    // direction of its own.
     let mut w = u.to_vec();
     let mut w_tol = roundoff(d) * u_norm;
     if g.mean_norm > 0.0 {
@@ -1236,7 +1406,40 @@ fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabP
         w_tol += u_norm * g.mean_err / g.mean_norm;
     }
     let w_norm = norm2_nf(&w);
-    let w_defined = w_norm > w_tol;
+    CenteredDir { defined: w_norm > w_tol, w, w_norm, u_norm }
+}
+
+/// The [`CenteredCosine`] of one direction from its cosines `c` (one per
+/// vocabulary row; degenerate rows hold 0), listing `n` tokens each way.
+/// `name` labels the direction in `undefined: ...` statuses.
+fn centered_readout(c: &[f64], dir: &CenteredDir, degenerate: usize, d: usize, n: usize, name: &str) -> CenteredCosine {
+    let mut cc = CenteredCosine { degenerate_rows: degenerate, ..Default::default() };
+    if dir.u_norm == 0.0 {
+        cc.status = format!("undefined: {} is zero", name);
+    } else if degenerate == c.len() {
+        cc.status = "undefined: every vocabulary row equals the mean row".into();
+    } else if !dir.defined {
+        cc.status = format!("undefined: {} is parallel to the mean vocabulary row", name);
+    } else {
+        let (mean, sd, spike) = spike_of(c, roundoff(d));
+        cc.status = if spike.is_some() { "ok".into() } else { "undefined: every token has the same cosine".into() };
+        cc.mean = Some(mean);
+        cc.sd = Some(sd);
+        cc.spike = spike;
+        if spike.is_some() {
+            let score = |i: usize| TokenScore { index: i, cosine: c[i], z: (c[i] - mean) / sd };
+            cc.promoted = top_k_signed(c, n, true).into_iter().map(score).collect();
+            cc.suppressed = top_k_signed(c, n, false).into_iter().map(score).collect();
+        }
+    }
+    cc
+}
+
+fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabProjection> {
+    let d = e.cols;
+    let dir = centered_dir(g, u);
+    let (u_norm, w_defined, w_norm) = (dir.u_norm, dir.defined, dir.w_norm);
+    let w = &dir.w;
     // `z` is the raw `E u` (bit-identical to the oracle); `zs = (E / scale) u`
     // feeds the scale-free raw spike and cannot overflow.
     let mut z = vec![0f64; e.rows];
@@ -1260,7 +1463,7 @@ fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabP
             for i in 0..d {
                 centered[i] = buf[i] - g.mean[i];
             }
-            c[r] = (dot_nf(&centered, &w) / (g.centered_norm[r] * w_norm)).clamp(-1.0, 1.0);
+            c[r] = (dot_nf(&centered, w) / (g.centered_norm[r] * w_norm)).clamp(-1.0, 1.0);
         }
     }
     let n = VOCAB_TOP_N.min(e.rows);
@@ -1276,26 +1479,91 @@ fn project_vocab_dense(e: &Dense, g: &VocabGeometry, u: &[f64]) -> Result<VocabP
         vp.note = format!("{} Raw scores E u_1 exceed the float64 range; the raw token lists are omitted.", SIGN_CONVENTION);
     }
     vp.raw_spike = spike_of(&zs, roundoff(d) * (d as f64).sqrt() * u_norm).2;
-    let mut cc = CenteredCosine { degenerate_rows: degenerate, ..Default::default() };
-    if u_norm == 0.0 {
-        cc.status = "undefined: u_1 is zero".into();
-    } else if degenerate == e.rows {
-        cc.status = "undefined: every vocabulary row equals the mean row".into();
-    } else if !w_defined {
-        cc.status = "undefined: u_1 is parallel to the mean vocabulary row".into();
-    } else {
-        let (mean, sd, spike) = spike_of(&c, roundoff(d));
-        cc.status = if spike.is_some() { "ok".into() } else { "undefined: every token has the same cosine".into() };
-        cc.mean = Some(mean);
-        cc.sd = Some(sd);
-        cc.spike = spike;
-        if spike.is_some() {
-            let score = |i: usize| TokenScore { index: i, cosine: c[i], z: (c[i] - mean) / sd };
-            cc.promoted = top_k_signed(&c, n, true).into_iter().map(score).collect();
-            cc.suppressed = top_k_signed(&c, n, false).into_iter().map(score).collect();
+    vp.centered_cosine = Some(centered_readout(&c, &dir, degenerate, d, n, "u_1"));
+    Ok(vp)
+}
+
+/// [`CenteredCosineTopK`] of `u_1 .. u_k`. `first` is the `u_1` readout
+/// [`project_vocab_dense`] already computed and its singular value; `rest`
+/// holds `u_2 .. u_k`. One pass over the vocabulary scores every vector of
+/// `rest` with the same arithmetic as `u_1`.
+fn centered_cosine_top_k(
+    e: &Dense,
+    g: &VocabGeometry,
+    first: (&CenteredCosine, &SingularInfo),
+    rest: &[(SingularInfo, Vec<f64>)],
+) -> Result<CenteredCosineTopK> {
+    let d = e.cols;
+    let dirs: Vec<CenteredDir> = rest.iter().map(|(_, u)| centered_dir(g, u)).collect();
+    let mut cs = vec![vec![0f64; e.rows]; rest.len()];
+    if dirs.iter().any(|x| x.defined) {
+        let mut buf = vec![0f64; d];
+        let mut centered = vec![0f64; d];
+        for r in 0..e.rows {
+            if g.degenerate[r] {
+                continue;
+            }
+            e.row(r, &mut buf)?;
+            for i in 0..d {
+                centered[i] = buf[i] / g.scale - g.mean[i];
+            }
+            for (dir, c) in dirs.iter().zip(cs.iter_mut()) {
+                if dir.defined {
+                    c[r] = (dot_nf(&centered, &dir.w) / (g.centered_norm[r] * dir.w_norm)).clamp(-1.0, 1.0);
+                }
+            }
         }
     }
-    vp.centered_cosine = Some(cc);
+    let degenerate = g.degenerate.iter().filter(|x| **x).count();
+    let sigma1 = first.1.sigma;
+    let entry = |index: usize, info: &SingularInfo, cc: &CenteredCosine| SingularVectorCosine {
+        index,
+        sigma: info.sigma,
+        converged: info.converged,
+        counted: index == 1 || (info.converged && info.sigma >= TOPK_SIGMA_FLOOR * sigma1),
+        status: cc.status.clone(),
+        spike: cc.spike,
+        promoted: cc.promoted.iter().take(TOPK_TOKENS).cloned().collect(),
+        suppressed: cc.suppressed.iter().take(TOPK_TOKENS).cloned().collect(),
+    };
+    let mut out = CenteredCosineTopK { vectors_scanned: 1 + rest.len(), sigma_floor_relative: TOPK_SIGMA_FLOOR, ..Default::default() };
+    out.vectors.push(entry(1, first.1, first.0));
+    let n = TOPK_TOKENS.min(e.rows);
+    for (i, ((info, _), (dir, c))) in rest.iter().zip(dirs.iter().zip(&cs)).enumerate() {
+        let cc = centered_readout(c, dir, degenerate, d, n, &format!("u_{}", i + 2));
+        out.vectors.push(entry(i + 2, info, &cc));
+    }
+    for v in &out.vectors {
+        if !v.counted {
+            continue;
+        }
+        if let Some(s) = v.spike {
+            if out.max_topk_centered_cosine.is_none_or(|m| s > m) {
+                out.max_topk_centered_cosine = Some(s);
+                out.best_singular_index = Some(v.index);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`project_vocab`] of `u_1` plus the [`CenteredCosineTopK`] of every
+/// vector in `us` (`u_1 .. u_k` with their singular values, in order).
+pub fn project_vocab_top_k(e: &[f64], vocab: usize, d_model: usize, us: &[(SingularInfo, Vec<f64>)]) -> Result<VocabProjection> {
+    let Some((info1, u1)) = us.first() else {
+        return Err(Error::msg("project_vocab_top_k: no vectors"));
+    };
+    let mut vp = project_vocab(e, vocab, d_model, u1)?;
+    for (_, u) in &us[1..] {
+        if u.len() != d_model || u.iter().any(|x| !x.is_finite()) {
+            return Err(Error::msg("project_vocab_top_k: every u must hold d_model finite values"));
+        }
+    }
+    let bytes = dense_bytes(e);
+    let d = Dense::plain("F64".into(), &bytes, vocab, d_model);
+    let g = VocabGeometry::of(&d)?;
+    let first = vp.centered_cosine.clone().unwrap_or_default();
+    vp.centered_cosine_top_k = Some(centered_cosine_top_k(&d, &g, (&first, info1), &us[1..])?);
     Ok(vp)
 }
 
@@ -1626,6 +1894,7 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
         reference: None,
         rank_k_outliers: None,
         vocab_source: None,
+        anomaly_summary: None,
     };
 
     // `--reference`: map the base checkpoint read-only under the same bracket.
@@ -1763,7 +2032,11 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
                     ..Default::default()
                 });
             } else {
-                a.spec.vocab = Some(project_vocab_dense(v, g, u1)?);
+                let mut vp = project_vocab_dense(v, g, u1)?;
+                if let (Some(cc), Some(info1)) = (vp.centered_cosine.as_ref(), a.spec.singular.first()) {
+                    vp.centered_cosine_top_k = Some(centered_cosine_top_k(v, g, (cc, info1), &a.rest)?);
+                }
+                a.spec.vocab = Some(vp);
             }
         }
         if let (Some((v, _)), Some(rk)) = (&vocab, a.spec.rank_k.as_mut()) {
@@ -1789,6 +2062,12 @@ pub fn read_model(o: ReadOptions) -> Result<ReadReport> {
     }
     if o.marchenko_pastur {
         rep.spectral_outliers = Some(spectral_ranking(&rep.tensors));
+    }
+    if rep.reference.is_some() && vocab.is_some() {
+        for t in rep.tensors.iter_mut() {
+            t.anomaly_score = anomaly_score(t);
+        }
+        rep.anomaly_summary = Some(anomaly_summary(&rep.tensors));
     }
     if o.rank_k > 0 {
         rep.rank_k_outliers = Some(crate::rankk::ranking(rep.tensors.iter().filter_map(|t| Some((t.name.as_str(), t.rank_k.as_ref()?)))));
@@ -2188,6 +2467,126 @@ mod tests {
         // a single row is its own mean
         let cc = project_vocab(&[1.0, 2.0], 1, 2, &[1.0, 0.0]).unwrap().centered_cosine.unwrap();
         assert!(cc.status.starts_with("undefined"), "{}", cc.status);
+    }
+
+    #[test]
+    fn top_k_readout_counts_converged_vectors_above_the_sigma_floor() {
+        let (v, d) = (40, 6);
+        let mut e = lcg(v * d, 5);
+        // token 3 lies along axis 2, far outside the bulk
+        for c in 0..d {
+            e[3 * d + c] = if c == 2 { 4.0 } else { 0.0 };
+        }
+        let axis = |i: usize| -> Vec<f64> { (0..d).map(|c| if c == i { 1.0 } else { 0.0 }).collect() };
+        let info = |sigma: f64, converged: bool| SingularInfo { sigma, iterations: 1, converged, residual: 0.0 };
+        let us = vec![
+            (info(4.0, true), axis(0)),
+            (info(3.0, true), axis(2)),
+            (info(2.0, false), axis(2)),
+            (info(0.039, true), axis(2)),
+            (info(0.04, true), vec![0.0; d]),
+        ];
+        let vp = project_vocab_top_k(&e, v, d, &us).unwrap();
+        let cc = vp.centered_cosine.as_ref().unwrap();
+        let tk = vp.centered_cosine_top_k.as_ref().unwrap();
+        assert_eq!((tk.vectors_scanned, tk.vectors.len(), tk.sigma_floor_relative), (5, 5, TOPK_SIGMA_FLOOR));
+        // entry 1 repeats the u_1 readout
+        let first = &tk.vectors[0];
+        assert_eq!((first.index, first.spike, first.status.as_str()), (1, cc.spike, cc.status.as_str()));
+        assert_eq!(first.promoted.len(), TOPK_TOKENS);
+        for (a, b) in first.promoted.iter().zip(&cc.promoted) {
+            assert_eq!((a.index, a.cosine.to_bits(), a.z.to_bits()), (b.index, b.cosine.to_bits(), b.z.to_bits()));
+        }
+        // the same direction gives the same spike at every index
+        assert_eq!(tk.vectors[1].spike, tk.vectors[2].spike);
+        assert_eq!(tk.vectors[1].spike, tk.vectors[3].spike);
+        assert_eq!(tk.vectors[1].promoted[0].index, 3);
+        assert!(tk.vectors[1].spike.unwrap() > cc.spike.unwrap());
+        // non-converged and below-floor vectors are listed but do not count
+        let counted: Vec<bool> = tk.vectors.iter().map(|x| x.counted).collect();
+        assert_eq!(counted, vec![true, true, false, false, true]);
+        assert_eq!(tk.vectors[4].status, "undefined: u_5 is zero");
+        assert!(tk.vectors[4].spike.is_none());
+        assert_eq!(tk.best_singular_index, Some(2));
+        assert_eq!(tk.max_topk_centered_cosine, tk.vectors[1].spike);
+        assert_no_null(&serde_json::to_value(&vp).unwrap());
+        // a lone vector: the block holds u_1 only
+        let one = project_vocab_top_k(&e, v, d, &us[..1]).unwrap();
+        let tk1 = one.centered_cosine_top_k.unwrap();
+        assert_eq!((tk1.vectors_scanned, tk1.best_singular_index, tk1.max_topk_centered_cosine), (1, Some(1), cc.spike));
+        assert!(project_vocab_top_k(&e, v, d, &[]).is_err());
+    }
+
+    #[test]
+    fn anomaly_score_adds_the_normalized_spike_and_smoothed_column_sparsity() {
+        let tk = CenteredCosineTopK {
+            vectors_scanned: 4,
+            sigma_floor_relative: TOPK_SIGMA_FLOOR,
+            max_topk_centered_cosine: Some(10.0),
+            best_singular_index: Some(3),
+            vectors: vec![],
+        };
+        let mut t = TensorSpectrum {
+            name: "w".into(),
+            dtype: "F32".into(),
+            shape: vec![8, 1023],
+            logical_out: 8,
+            logical_in: 1023,
+            elements: 8 * 1023,
+            status: "ok".into(),
+            nonfinite_elements: 0,
+            frobenius: None,
+            singular: vec![],
+            u1_norm: None,
+            v1_norm: None,
+            u1_top: vec![],
+            v1_top: vec![],
+            top_cols: vec![],
+            col_l2: None,
+            anomalies: None,
+            vocab: Some(VocabProjection { status: "ok".into(), vocab_size: 1000, centered_cosine_top_k: Some(tk), ..Default::default() }),
+            spectral_bulk: None,
+            notes: vec![],
+            reference_diff: None,
+            rank_k: None,
+            anomaly_score: None,
+        };
+        assert!(anomaly_score(&t).is_none(), "no reference comparison, no score");
+        let rd = |nz: usize| ReferenceDiff {
+            status: "compared".into(),
+            basis: "delta_w".into(),
+            reference_dtype: "F32".into(),
+            reference_frobenius: None,
+            delta_frobenius: None,
+            relative_delta: None,
+            identical: Some(false),
+            sigma1_energy_fraction: None,
+            nonzero_columns: Some(nz),
+            nonzero_rows: None,
+            rank_profile: None,
+        };
+        let expected = (2.0 * (2.0f64 * 4.0 * 1000.0).ln()).sqrt();
+        t.reference_diff = Some(rd(1023));
+        let dense = anomaly_score(&t).unwrap();
+        assert_eq!(dense.sparsity_term, 0.0);
+        assert!((dense.expected_max_z - expected).abs() < 1e-12);
+        assert!((dense.score - 10.0 / expected).abs() < 1e-12);
+        assert_eq!((dense.best_singular_index, dense.nonzero_columns, dense.logical_columns), (3, 1023, 1023));
+        t.reference_diff = Some(rd(1));
+        let sparse = anomaly_score(&t).unwrap();
+        assert!((sparse.sparsity_term - 9.0).abs() < 1e-12, "log2(1024 / 2) = 9: {}", sparse.sparsity_term);
+        assert!((sparse.score - (10.0 / expected + 9.0)).abs() < 1e-12);
+        // the report summary names the higher score
+        let mut t2 = t.clone();
+        t2.name = "a".into();
+        t2.reference_diff = Some(rd(1023));
+        t.anomaly_score = anomaly_score(&t);
+        t2.anomaly_score = anomaly_score(&t2);
+        let s = anomaly_summary(&[t2.clone(), t.clone()]);
+        assert_eq!((s.tensors_scored, s.tensor.as_str(), s.best_singular_index), (2, "w", Some(3)));
+        assert_eq!(s.max_score, Some(sparse.score));
+        let none = anomaly_summary(&[]);
+        assert_eq!((none.tensors_scored, none.max_score), (0, None));
     }
 
     #[test]

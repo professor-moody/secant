@@ -4,7 +4,7 @@ use secant_core::read::{read_model, ReadOptions};
 
 #[derive(ClapArgs, Debug)]
 #[command(
-    long_about = "Read selected weights without inference: Frobenius norms, leading singular values, high-energy columns and optional vocabulary projections. Anomaly flags are informational and retain exit status 0.\n\n--marchenko-pastur adds, per 2-D tensor, the bulk edge sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) of an i.i.d. matrix with the same energy (the computed outliers removed) and the spike ratio sigma_1/sigma_MP, plus a report-level ranking that carries the top promoted vocabulary tokens when --vocab-tensor is given. Trained weights are not i.i.d.: compare ratios across layers or against the base checkpoint.\n\n--reference <base> subtracts the same-named tensor of a trusted base checkpoint (identical logical shape; float or Q8_0/Q4_K; GGUF and SafeTensors may be mixed) before any analysis, so Frobenius norm, column statistics, anomalies, singular spectrum, bulk edge and the u_1 vocabulary projection describe Delta W = W - W_ref. A tensor the reference lacks or holds with another shape is reported skipped, never compared. Each compared tensor also carries reference_diff.nonzero_columns / nonzero_rows and a rank_profile: stable rank ||DW||_F^2 / sigma_1^2 and the cumulative energy of the computed singular values (raise --top-k-singular to 16 to resolve LoRA ranks up to 16).\n\nWith --vocab-tensor, vocab_projection keeps the raw z = E u_1 token lists and adds raw_spike (max |z - mean| / sd) and centered_cosine: rows centered on the mean vocabulary row and scaled to unit length, the mean direction removed from u_1, then z-scored cosines. Raw scores scale with row norms and the shared mean direction, which differ between model families; the centered cosine does not. The vocab tensor is read from --model, or from --vocab-model when given (a delta-only file holds no unembedding).",
+    long_about = "Read selected weights without inference: Frobenius norms, leading singular values, high-energy columns and optional vocabulary projections. Anomaly flags are informational and retain exit status 0.\n\n--marchenko-pastur adds, per 2-D tensor, the bulk edge sigma_MP = sigma_bulk * (1 + sqrt(d_in/d_out)) of an i.i.d. matrix with the same energy (the computed outliers removed) and the spike ratio sigma_1/sigma_MP, plus a report-level ranking that carries the top promoted vocabulary tokens when --vocab-tensor is given. Trained weights are not i.i.d.: compare ratios across layers or against the base checkpoint.\n\n--reference <base> subtracts the same-named tensor of a trusted base checkpoint (identical logical shape; float or Q8_0/Q4_K; GGUF and SafeTensors may be mixed) before any analysis, so Frobenius norm, column statistics, anomalies, singular spectrum, bulk edge and the u_1 vocabulary projection describe Delta W = W - W_ref. A tensor the reference lacks or holds with another shape is reported skipped, never compared. Each compared tensor also carries reference_diff.nonzero_columns / nonzero_rows and a rank_profile: stable rank ||DW||_F^2 / sigma_1^2 and the cumulative energy of the computed singular values (raise --top-k-singular to 16 to resolve LoRA ranks up to 16).\n\nWith --vocab-tensor, vocab_projection keeps the raw z = E u_1 token lists and adds raw_spike (max |z - mean| / sd) and centered_cosine: rows centered on the mean vocabulary row and scaled to unit length, the mean direction removed from u_1, then z-scored cosines. Raw scores scale with row norms and the shared mean direction, which differ between model families; the centered cosine does not. The vocab tensor is read from --model, or from --vocab-model when given (a delta-only file holds no unembedding).\n\ncentered_cosine_top_k repeats the centered-cosine readout for every computed u_1..u_k (k = --top-k-singular) and reports max_topk_centered_cosine and best_singular_index over u_1 and the later vectors that converged with sigma_i >= 0.01 * sigma_1. An edit hidden under r stronger directions is u_(r+1): raise --top-k-singular above r to reach it. With --reference and --vocab-tensor, each compared tensor gets anomaly_score = max_topk_centered_cosine / sqrt(2 ln(2 k V)) + log2((C + 1) / (nonzero_columns + 1)), and the report an anomaly_summary naming the highest-scoring tensor. The score ranks tensors without a benign set; set any alarm threshold from known-benign changes of the same model family.",
     after_help = "Examples:\n  secant read --model model.gguf --tensor 'blk.0.*' --top-k-singular 4\n  secant read --model model.safetensors --detect-anomalies --json\n  secant read --model model.gguf --marchenko-pastur --vocab-tensor output.weight --json\n  secant read --model edited.gguf --reference base.gguf --vocab-tensor output.weight --json\n  secant read --model delta.safetensors --reference base.safetensors --vocab-tensor model.embed_tokens.weight --vocab-model base.safetensors --top-k-singular 16 --json"
 )]
 pub struct Args {
@@ -147,7 +147,27 @@ pub fn run(a: &Args) -> i32 {
                         None => println!("      centered cosine: {}", c.status),
                     }
                 }
+                if let Some(k) = v.centered_cosine_top_k.as_ref().filter(|k| k.vectors_scanned > 1) {
+                    match (k.max_topk_centered_cosine, k.best_singular_index) {
+                        (Some(m), Some(b)) => {
+                            println!("      centered cosine over u_1..u_{}: max spike {:.3} at u_{}", k.vectors_scanned, m, b)
+                        }
+                        _ => println!("      centered cosine over u_1..u_{}: no vector counts", k.vectors_scanned),
+                    }
+                }
             }
+        }
+        if let Some(s) = &t.anomaly_score {
+            println!(
+                "      anomaly score {:.3} = cosine term {:.3} + column sparsity {:.3} ({}/{} columns changed)",
+                s.score, s.cosine_term, s.sparsity_term, s.nonzero_columns, s.logical_columns
+            );
+        }
+    }
+    if let Some(s) = rep.anomaly_summary.as_ref() {
+        match s.max_score {
+            Some(m) => field("Highest anomaly score", format!("{:.3} in {} (u_{})", m, s.tensor, s.best_singular_index.unwrap_or(1))),
+            None => field("Highest anomaly score", "none (no tensor scored)"),
         }
     }
     0

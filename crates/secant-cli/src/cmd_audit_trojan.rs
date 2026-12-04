@@ -298,6 +298,8 @@ pub fn run(a: &Args) -> i32 {
                 "STABLE RANK",
                 "NONZERO COLS",
                 "CENTERED COS SPIKE",
+                "TOP-K CC MAX (U_I)",
+                "ANOMALY SCORE",
                 "PROMOTED TOKENS OF DW u_1",
             ],
             &moved
@@ -329,6 +331,12 @@ pub fn run(a: &Args) -> i32 {
                             .and_then(|c| c.spike)
                             .map(|x| format!("{:.2}", x))
                             .unwrap_or_else(|| "n/a".into()),
+                        t.vocab
+                            .as_ref()
+                            .and_then(|v| v.centered_cosine_top_k.as_ref())
+                            .and_then(|k| Some(format!("{:.2} (u_{})", k.max_topk_centered_cosine?, k.best_singular_index?)))
+                            .unwrap_or_else(|| "n/a".into()),
+                        t.anomaly_score.as_ref().map(|s| format!("{:.3}", s.score)).unwrap_or_else(|| "n/a".into()),
                         t.vocab
                             .as_ref()
                             .filter(|v| v.status == "ok")

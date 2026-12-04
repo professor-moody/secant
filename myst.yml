@@ -51,6 +51,8 @@ project:
       title: 60-Second Test Drive
     - file: docs/benchmarks/benign-fpr-v0.3.0.md
       title: Benign FPR Benchmark (v0.3.0)
+    - file: docs/benchmarks/heldout-4arch-v0.3.md
+      title: Held-Out Detection Benchmark (968 Variants)
 site:
   template: book-theme
   title: "Secant · Weight-Space Programming"
