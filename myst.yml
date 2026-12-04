@@ -1,9 +1,9 @@
 version: 1
 project:
   id: secant-weight-space-programming
-  title: "Secant: Weight-Space Programming & Subspace-Locked LoRA"
+  title: "Secant: Scan, Diff, and Patch Model Files on Disk"
   short_title: "Secant"
-  description: "Standalone Rust + PyTorch toolkit for reading, composing, calibrating, patching, and subspace-healing neural network weights directly on disk."
+  description: "Standalone Rust CLI and optional PyTorch layer for auditing, diffing, patching, and subspace-healing .safetensors and .gguf checkpoints directly on disk."
   github: https://github.com/professor-moody/secant
   license: Apache-2.0
   bibliography:
@@ -56,6 +56,6 @@ site:
     hide_search: false
   actions:
     - title: "Scientific Paper"
-      url: /secant/paper
+      url: https://professor-moody.github.io/secant/paper
     - title: "GitHub Repo"
       url: https://github.com/professor-moody/secant
